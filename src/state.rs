@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
 use crate::config::Config;
 use crate::docker::{self, DockerApi};
 use crate::events::EventBus;
 use crate::fsops;
 use crate::sftp::SftpManager;
 use crate::{log_debug, log_error, log_info};
+use serde_json::Value;
 
 pub struct CachedListing {
     pub payload: Value,
@@ -253,7 +253,6 @@ impl AppState {
             None => Ok((false, false)),
         }
     }
-
 }
 
 pub type SharedState = Arc<AppState>;

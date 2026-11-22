@@ -133,7 +133,9 @@ async fn authenticate(socket: &mut WebSocket, key: &str, container_id: &str) -> 
 }
 
 async fn handle_client_command(state: &SharedState, id: &str, text: &str) {
-    let Some(value) = parse_message(text) else { return };
+    let Some(value) = parse_message(text) else {
+        return;
+    };
     if value.get("event").and_then(|v| v.as_str()) != Some("CMD") {
         return;
     }
@@ -150,7 +152,12 @@ async fn console_loop(mut socket: WebSocket, state: SharedState, id: String) -> 
 
     // Seed with the last 100 lines, then stream live output.
     let tail = state.docker.tail_logs(&id, 100).await;
-    if !tail.is_empty() && socket.send(Message::Binary(tail.into_bytes())).await.is_err() {
+    if !tail.is_empty()
+        && socket
+            .send(Message::Binary(tail.into_bytes()))
+            .await
+            .is_err()
+    {
         return Ok(());
     }
 

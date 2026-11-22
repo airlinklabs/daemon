@@ -36,7 +36,9 @@ pub fn router() -> Router<SharedState> {
 }
 
 fn body_string(body: &Value, key: &str) -> Option<String> {
-    body.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+    body.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
 }
 
 fn require_id(body: &Value) -> ApiResult<String> {
@@ -60,10 +62,16 @@ async fn list(
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<Value>> {
     let id = require_query_id(&query)?;
-    let relative = query.get("path").cloned().unwrap_or_else(|| "/".to_string());
+    let relative = query
+        .get("path")
+        .cloned()
+        .unwrap_or_else(|| "/".to_string());
     let filter = query.get("filter").cloned().filter(|f| !f.is_empty());
 
-    let cache_key = format!("list|{id}|{relative}|{}", filter.clone().unwrap_or_default());
+    let cache_key = format!(
+        "list|{id}|{relative}|{}",
+        filter.clone().unwrap_or_default()
+    );
     if let Some(cached) = state.cached_listing(&cache_key, LIST_CACHE_TTL) {
         return Ok(Json(cached));
     }
@@ -123,9 +131,7 @@ fn build_listing(
                 .extension()
                 .map(|e| e.to_string_lossy().to_string())
         };
-        let category = extension
-            .as_deref()
-            .and_then(|ext| state.category_for(ext));
+        let category = extension.as_deref().and_then(|ext| state.category_for(ext));
         entries.push(Entry {
             name,
             kind: if is_dir { "directory" } else { "file" }.to_string(),
@@ -143,7 +149,10 @@ async fn size(
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<Value>> {
     let id = require_query_id(&query)?;
-    let relative = query.get("path").cloned().unwrap_or_else(|| "/".to_string());
+    let relative = query
+        .get("path")
+        .cloned()
+        .unwrap_or_else(|| "/".to_string());
     let value = tokio::task::spawn_blocking({
         let state = state.clone();
         move || -> ApiResult<u64> {
@@ -194,7 +203,10 @@ async fn read_content(
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<axum::response::Response> {
     let id = require_query_id(&query)?;
-    let relative = query.get("path").cloned().unwrap_or_else(|| "/".to_string());
+    let relative = query
+        .get("path")
+        .cloned()
+        .unwrap_or_else(|| "/".to_string());
     let path = fsops::resolve_in_volume(&state.cfg.data_dir, &id, &relative, true)?;
 
     let bytes = tokio::task::spawn_blocking({
@@ -214,7 +226,10 @@ async fn read_content(
 
     use axum::response::IntoResponse;
     Ok((
-        [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
         String::from_utf8_lossy(&bytes).to_string(),
     )
         .into_response())
@@ -229,7 +244,9 @@ async fn write_content(
     let content = body_string(&body, "content").unwrap_or_default();
     let path = fsops::resolve_in_volume(&state.cfg.data_dir, &id, &relative, false)?;
     archive::write_bytes(&path, content.as_bytes())?;
-    Ok(Json(json!({ "message": "File content successfully saved." })))
+    Ok(Json(
+        json!({ "message": "File content successfully saved." }),
+    ))
 }
 
 async fn download(
@@ -237,7 +254,10 @@ async fn download(
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult<axum::response::Response> {
     let id = require_query_id(&query)?;
-    let relative = query.get("path").cloned().unwrap_or_else(|| "/".to_string());
+    let relative = query
+        .get("path")
+        .cloned()
+        .unwrap_or_else(|| "/".to_string());
     let path = fsops::resolve_in_volume(&state.cfg.data_dir, &id, &relative, true)?;
     if path.is_dir() {
         return Err(ApiError::bad("Path is a directory."));
@@ -245,7 +265,10 @@ async fn download(
     crate::routes::instances::file_response(&path, "application/octet-stream").await
 }
 
-async fn remove(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+async fn remove(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
     let id = require_id(&body)?;
     let relative = body_string(&body, "path").unwrap_or_else(|| "/".to_string());
     let components = fsops::safe_components(&relative)?;
@@ -259,7 +282,9 @@ async fn remove(State(state): State<SharedState>, Json(body): Json<Value>) -> Ap
     } else {
         std::fs::remove_file(&path)?;
     }
-    Ok(Json(json!({ "message": "File/Folder successfully removed." })))
+    Ok(Json(
+        json!({ "message": "File/Folder successfully removed." }),
+    ))
 }
 
 async fn zip(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
@@ -292,10 +317,7 @@ async fn zip(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiRe
                 continue;
             }
         };
-        sources.push((
-            full,
-            clean.trim_start_matches(['/', '\\']).to_string(),
-        ));
+        sources.push((full, clean.trim_start_matches(['/', '\\']).to_string()));
     }
 
     if sources.is_empty() {
@@ -320,11 +342,14 @@ async fn zip(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiRe
     Ok(Json(json!({ "zipPath": zip_path.to_string_lossy() })))
 }
 
-async fn unzip(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+async fn unzip(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
     let id = require_id(&body)?;
     let relative = body_string(&body, "path").unwrap_or_else(|| "/".to_string());
-    let zipname = body_string(&body, "zipname")
-        .ok_or_else(|| ApiError::bad("Archive name is required."))?;
+    let zipname =
+        body_string(&body, "zipname").ok_or_else(|| ApiError::bad("Archive name is required."))?;
 
     let volume = state.docker.volume_path(&id);
     let archive_path = fsops::resolve_in_base(&volume, &format!("{relative}/{zipname}"), true)?;
@@ -344,7 +369,10 @@ async fn unzip(State(state): State<SharedState>, Json(body): Json<Value>) -> Api
     Ok(Json(json!({ "message": "File successfully unzipped." })))
 }
 
-async fn rename(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+async fn rename(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
     let id = require_id(&body)?;
     let old_relative = body_string(&body, "path").unwrap_or_else(|| "/".to_string());
     let new_relative = body_string(&body, "newPath")
@@ -394,7 +422,10 @@ fn decode_content(value: &Value) -> ApiResult<Vec<u8>> {
     }
 }
 
-async fn upload(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+async fn upload(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
     let id = require_id(&body)?;
     let relative = body_string(&body, "path").unwrap_or_else(|| "/".to_string());
     let file_name = body_string(&body, "fileName").unwrap_or_default();
@@ -430,8 +461,8 @@ async fn create_empty(
 ) -> ApiResult<Json<Value>> {
     let id = require_id(&body)?;
     let relative = body_string(&body, "path").unwrap_or_else(|| "/".to_string());
-    let file_name = body_string(&body, "fileName")
-        .ok_or_else(|| ApiError::bad("File name is required."))?;
+    let file_name =
+        body_string(&body, "fileName").ok_or_else(|| ApiError::bad("File name is required."))?;
     if !fsops::validate_file_name(&file_name) {
         return Err(ApiError::bad("Invalid file name."));
     }
@@ -455,8 +486,8 @@ async fn append_file(
 ) -> ApiResult<Json<Value>> {
     let id = require_id(&body)?;
     let relative = body_string(&body, "path").unwrap_or_else(|| "/".to_string());
-    let file_name = body_string(&body, "fileName")
-        .ok_or_else(|| ApiError::bad("File name is required."))?;
+    let file_name =
+        body_string(&body, "fileName").ok_or_else(|| ApiError::bad("File name is required."))?;
     if !fsops::validate_file_name(&file_name) {
         return Err(ApiError::bad("Invalid file name."));
     }
@@ -482,7 +513,10 @@ async fn append_file(
     file.write_all(&bytes)?;
 
     let chunk = body.get("chunkIndex").and_then(|v| v.as_u64()).unwrap_or(0);
-    let total = body.get("totalChunks").and_then(|v| v.as_u64()).unwrap_or(1);
+    let total = body
+        .get("totalChunks")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1);
     Ok(Json(json!({
         "message": "Chunk appended successfully.",
         "chunkIndex": chunk,
@@ -492,10 +526,15 @@ async fn append_file(
     })))
 }
 
-async fn mkdir(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+async fn mkdir(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
     let id = require_id(&body)?;
     let relative = body_string(&body, "path").unwrap_or_else(|| "/".to_string());
     let path = fsops::resolve_in_volume(&state.cfg.data_dir, &id, &relative, false)?;
     std::fs::create_dir_all(&path)?;
-    Ok(Json(json!({ "message": "Directory created.", "path": relative })))
+    Ok(Json(
+        json!({ "message": "Directory created.", "path": relative }),
+    ))
 }

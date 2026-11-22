@@ -91,7 +91,9 @@ pub fn validate_file_name(name: &str) -> bool {
     {
         return false;
     }
-    !name.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    !name
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
 }
 
 /// Split a daemon-relative path into safe components.
@@ -106,10 +108,14 @@ pub fn safe_components(relative: &str) -> ApiResult<Vec<String>> {
             continue;
         }
         if raw == ".." {
-            return Err(ApiError::bad("Invalid path: Directory traversal is not allowed."));
+            return Err(ApiError::bad(
+                "Invalid path: Directory traversal is not allowed.",
+            ));
         }
         if raw.contains(':') {
-            return Err(ApiError::bad("Invalid path: drive letters and stream names are not allowed."));
+            return Err(ApiError::bad(
+                "Invalid path: drive letters and stream names are not allowed.",
+            ));
         }
         if raw.len() > 255 {
             return Err(ApiError::bad("Invalid path: component too long."));
@@ -274,7 +280,8 @@ pub fn load_category_map(storage_dir: &Path) -> std::collections::HashMap<String
         for (category, extensions) in obj {
             if let Some(list) = extensions.as_array() {
                 for ext in list.iter().filter_map(|v| v.as_str()) {
-                    map.entry(ext.to_string()).or_insert_with(|| category.clone());
+                    map.entry(ext.to_string())
+                        .or_insert_with(|| category.clone());
                 }
             }
         }

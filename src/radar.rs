@@ -26,8 +26,8 @@ const HARDCODED_EXCLUDE: [&str; 11] = [
 ];
 const SCANNABLE_EXTENSIONS: [&str; 26] = [
     ".jar", ".sh", ".bat", ".cmd", ".ps1", ".py", ".php", ".exe", ".dll", ".so", ".elf", ".bin",
-    ".json", ".yml", ".yaml", ".toml", ".conf", ".cfg", ".ini", ".js", ".ts", ".rb", ".pl",
-    ".lua", ".bin", ".txt",
+    ".json", ".yml", ".yaml", ".toml", ".conf", ".cfg", ".ini", ".js", ".ts", ".rb", ".pl", ".lua",
+    ".bin", ".txt",
 ];
 const MAX_FILE_SIZE_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -131,8 +131,7 @@ pub fn scan_volume(data_dir: &Path, id: &str, script: &RadarScript) -> ApiResult
 
     let mut results = Vec::new();
     for pattern in &script.patterns {
-        let matcher: Option<Box<dyn Fn(&str) -> bool + Send + Sync>> = match pattern.kind.as_str()
-        {
+        let matcher: Option<Matcher> = match pattern.kind.as_str() {
             "filename" => {
                 let glob = format!("*{}*", pattern.pattern);
                 Some(Box::new(move |name: &str| wildcard_match(&glob, name)))
@@ -204,7 +203,9 @@ pub fn scan_volume(data_dir: &Path, id: &str, script: &RadarScript) -> ApiResult
 
 /// Tiny helper that compiles a case-insensitive regex without pulling in a
 /// full regex dependency: `(?i)` prefix is added explicitly.
-fn regex_lite(pattern: &str) -> Option<Box<dyn Fn(&str) -> bool + Send + Sync>> {
+type Matcher = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
+fn regex_lite(pattern: &str) -> Option<Matcher> {
     let lowered = pattern.to_ascii_lowercase();
     // If the pattern has no regex meta characters, do a fast case-insensitive
     // substring search; otherwise fall back to a simple alternation match.

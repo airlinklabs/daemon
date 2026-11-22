@@ -34,8 +34,12 @@ walkdir = "2"
 flate2 = "1"
 tar = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+sevenz-rust2 = { version = "0.25", features = ["util"] }
 sysinfo = "0.32"
 dotenvy = "0.15"
+
+[dev-dependencies]
+sevenz-rust2 = { version = "0.25", features = ["util", "compress"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

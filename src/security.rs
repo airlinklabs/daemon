@@ -51,7 +51,13 @@ fn reject(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-fn sign(key: &str, method: &str, path: &str, body: &str, timestamp: i64) -> Option<Vec<u8>> {
+pub(crate) fn sign(
+    key: &str,
+    method: &str,
+    path: &str,
+    body: &str,
+    timestamp: i64,
+) -> Option<Vec<u8>> {
     let mut mac = HmacSha256::new_from_slice(key.as_bytes()).ok()?;
     mac.update(format!("{timestamp}:{}:{path}:{body}", method.to_uppercase()).as_bytes());
     Some(mac.finalize().into_bytes().to_vec())
@@ -85,7 +91,7 @@ pub async fn guard(
     let cfg = &state.cfg;
 
     // 1. IP allowlist (only enforced when ALLOWED_IPS is configured).
-    if !cfg.allowed_ips.is_empty() && !cfg.allowed_ips.iter().any(|a| *a == ip) {
+    if !cfg.allowed_ips.is_empty() && !cfg.allowed_ips.contains(&ip) {
         log_warn!("Blocked connection from {ip} - not in ALLOWED_IPS");
         return reject(StatusCode::FORBIDDEN, "Access denied");
     }
@@ -156,11 +162,7 @@ pub async fn guard(
             };
             let now = chrono::Utc::now().timestamp();
             if (now - timestamp).abs() > SIGNATURE_WINDOW_SECONDS {
-                log_warn!(
-                    "Rejected request with stale timestamp: {} {}",
-                    method,
-                    path
-                );
+                log_warn!("Rejected request with stale timestamp: {} {}", method, path);
                 return reject(StatusCode::UNAUTHORIZED, "Request timestamp out of window");
             }
 
@@ -229,7 +231,10 @@ pub async fn guard(
         "cross-origin-resource-policy",
         HeaderValue::from_static("same-origin"),
     );
-    headers.insert("x-airlinkd-version", HeaderValue::from_static(env!("CARGO_PKG_VERSION")));
+    headers.insert(
+        "x-airlinkd-version",
+        HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
     response
 }
 
@@ -262,12 +267,7 @@ fn allow_request(state: &SharedState, ip: IpAddr) -> bool {
 }
 
 /// Generate the signature headers a panel would send (used by `dev sign`).
-pub fn signature_headers(
-    key: &str,
-    method: &str,
-    path: &str,
-    body: &str,
-) -> (String, String) {
+pub fn signature_headers(key: &str, method: &str, path: &str, body: &str) -> (String, String) {
     let timestamp = chrono::Utc::now().timestamp();
     let signature = sign(key, method, path, body, timestamp)
         .map(hex::encode)

@@ -88,6 +88,16 @@ pub struct DockerApi {
     pub cfg: Arc<Config>,
 }
 
+/// Parameters for creating and starting a game server container.
+pub struct StartRequest<'a> {
+    pub id: &'a str,
+    pub image: &'a str,
+    pub env: HashMap<String, String>,
+    pub ports: &'a str,
+    pub memory_mb: i64,
+    pub cpu_percent: i64,
+}
+
 impl DockerApi {
     pub fn new(client: Docker, cfg: Arc<Config>) -> Self {
         DockerApi { client, cfg }
@@ -167,28 +177,32 @@ impl DockerApi {
                 }
             }
         }
-        bus.emit(container_id, "pulling", format!("Image {image} pulled successfully"));
+        bus.emit(
+            container_id,
+            "pulling",
+            format!("Image {image} pulled successfully"),
+        );
         Ok(())
     }
 
     fn volume_bind(&self, host: &Path, container_path: &str) -> String {
         // Normalise away Windows' `\\?\` verbatim prefix: Docker Desktop
         // rejects verbatim host paths in bind specifications.
-        let host = fsops::normalize_path(&host.canonicalize().unwrap_or_else(|_| host.to_path_buf()));
+        let host =
+            fsops::normalize_path(&host.canonicalize().unwrap_or_else(|_| host.to_path_buf()));
         format!("{}:{container_path}", host.display())
     }
 
     /// Create and start a game server container (port of `startContainer`).
-    pub async fn start_server(
-        &self,
-        id: &str,
-        image: &str,
-        env: HashMap<String, String>,
-        ports: &str,
-        memory_mb: i64,
-        cpu_percent: i64,
-        bus: &EventBus,
-    ) -> ApiResult<()> {
+    pub async fn start_server(&self, request: StartRequest<'_>, bus: &EventBus) -> ApiResult<()> {
+        let StartRequest {
+            id,
+            image,
+            env,
+            ports,
+            memory_mb,
+            cpu_percent,
+        } = request;
         bus.emit(id, "pulling", "Preparing environment");
 
         // Force-remove any stale container with this name.
@@ -285,7 +299,13 @@ impl DockerApi {
 
         let created = self
             .client
-            .create_container(Some(CreateContainerOptions { name: id, platform: None }), config)
+            .create_container(
+                Some(CreateContainerOptions {
+                    name: id,
+                    platform: None,
+                }),
+                config,
+            )
             .await;
         if let Err(err) = created {
             return Err(ApiError::internal(format!("create_container: {err}")));
@@ -399,11 +419,7 @@ impl DockerApi {
         let normalised = script.replace("\r\n", "\n").replace('\r', "\n");
         let config = ContainerConfig {
             image: Some(image.to_string()),
-            entrypoint: Some(vec![
-                entrypoint.to_string(),
-                "-c".to_string(),
-                normalised,
-            ]),
+            entrypoint: Some(vec![entrypoint.to_string(), "-c".to_string(), normalised]),
             env: Some(
                 env.iter()
                     .map(|(k, v)| format!("{k}={v}"))
@@ -597,7 +613,7 @@ impl DockerApi {
             .await
             .map_err(|e| ApiError::internal(format!("attach failed: {e}")))?;
 
-        Ok(attach 
+        Ok(attach
             .output
             .filter_map(|chunk| async move { chunk.ok().map(|log| log.into_bytes()) }))
     }
@@ -829,7 +845,8 @@ impl DockerApi {
             )
             .await;
 
-        self.ensure_image(SFTP_IMAGE, name, &EventBus::new()).await?;
+        self.ensure_image(SFTP_IMAGE, name, &EventBus::new())
+            .await?;
 
         #[cfg(unix)]
         {
@@ -857,7 +874,9 @@ impl DockerApi {
                 binds: Some(vec![format!(
                     "{}:/home/{username}/upload",
                     fsops::normalize_path(
-                        &volume.canonicalize().unwrap_or_else(|_| volume.to_path_buf())
+                        &volume
+                            .canonicalize()
+                            .unwrap_or_else(|_| volume.to_path_buf())
                     )
                     .display()
                 )]),
@@ -907,12 +926,25 @@ pub fn parse_port_bindings(ports: &str) -> HashMap<String, Option<Vec<PortBindin
             continue;
         }
         let mut parts = mapping.split(':');
-        let host = parts.next().unwrap_or("");
-        let container = parts.next().unwrap_or("");
+        let host = parts.next().unwrap_or("").trim();
+        let container_raw = parts.next().unwrap_or("").trim();
+        // Ports may carry an explicit protocol (`25565:25565/udp`); the panel
+        // normally sends plain TCP allocations.
+        let (container, protocol) = match container_raw.rsplit_once('/') {
+            Some((number, protocol)) => {
+                let protocol = protocol.trim().to_ascii_lowercase();
+                let protocol = match protocol.as_str() {
+                    "udp" | "sctp" => protocol,
+                    _ => "tcp".to_string(),
+                };
+                (number.trim(), protocol)
+            }
+            None => (container_raw, "tcp".to_string()),
+        };
         match (host.parse::<u16>(), container.parse::<u16>()) {
             (Ok(host_port), Ok(container_port)) => {
                 result.insert(
-                    format!("{container_port}/tcp"),
+                    format!("{container_port}/{protocol}"),
                     Some(vec![PortBinding {
                         host_ip: None,
                         host_port: Some(host_port.to_string()),

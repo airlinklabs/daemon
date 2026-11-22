@@ -227,7 +227,9 @@ fn dev_init() -> i32 {
 
 fn snapshot_sources(dir: &Path) -> Vec<(PathBuf, u128)> {
     let mut out = Vec::new();
-    let walker = walkdir::WalkDir::new(dir).into_iter().filter_map(|e| e.ok());
+    let walker = walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(|e| e.ok());
     for entry in walker {
         if entry.file_type().is_file() {
             let modified = entry
@@ -314,10 +316,7 @@ async fn dev_watch() -> i32 {
 
 fn dev_sign(args: &[String]) -> i32 {
     let method = args.first().cloned().unwrap_or_else(|| "GET".to_string());
-    let path = args
-        .get(1)
-        .cloned()
-        .unwrap_or_else(|| "/".to_string());
+    let path = args.get(1).cloned().unwrap_or_else(|| "/".to_string());
     let body = args.get(2).cloned().unwrap_or_default();
 
     let cfg = match Config::load() {
@@ -328,15 +327,17 @@ fn dev_sign(args: &[String]) -> i32 {
         }
     };
 
-    let (timestamp, signature) =
-        security::signature_headers(&cfg.key, &method, &path, &body);
+    let (timestamp, signature) = security::signature_headers(&cfg.key, &method, &path, &body);
 
     let auth = security::basic_auth_header(&cfg.key);
 
     println!("Authorization: {auth}");
     println!("X-Airlink-Timestamp: {timestamp}");
     println!("X-Airlink-Signature: {signature}");
-    println!("Signed payload: {timestamp}:{}:{path}:{body}", method.to_uppercase());
+    println!(
+        "Signed payload: {timestamp}:{}:{path}:{body}",
+        method.to_uppercase()
+    );
     println!();
     println!(
         "curl -s -X {method} \"http://127.0.0.1:{port}{path}\" \\\n  -H \"Authorization: {auth}\" \\\n  -H \"X-Airlink-Timestamp: {timestamp}\" \\\n  -H \"X-Airlink-Signature: {signature}\" \\\n  -H \"Content-Type: application/json\"{data}",
@@ -353,7 +354,10 @@ fn dev_sign(args: &[String]) -> i32 {
 fn dev_config() -> i32 {
     match Config::load() {
         Ok(cfg) => {
-            println!("{}", serde_json::to_string_pretty(&cfg.describe()).unwrap_or_default());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&cfg.describe()).unwrap_or_default()
+            );
             0
         }
         Err(err) => {
@@ -401,12 +405,20 @@ async fn doctor() -> i32 {
     println!("airlinkd doctor\n");
     let mut healthy = true;
 
-    println!("platform      : {}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    println!(
+        "platform      : {}-{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
     println!("docker socket : {}", crate::app::docker_socket_hint());
 
     let cfg = match Config::load() {
         Ok(cfg) => {
-            println!("config        : ok (port {}, compat {})", cfg.port, cfg.compat.as_str());
+            println!(
+                "config        : ok (port {}, compat {})",
+                cfg.port,
+                cfg.compat.as_str()
+            );
             Some(cfg)
         }
         Err(err) => {
@@ -462,7 +474,11 @@ async fn doctor() -> i32 {
 
     println!(
         "\nresult        : {}",
-        if healthy { "all checks passed" } else { "issues found" }
+        if healthy {
+            "all checks passed"
+        } else {
+            "issues found"
+        }
     );
     if healthy {
         0
@@ -571,7 +587,10 @@ async fn probe(args: Vec<String>) -> i32 {
     if report.count == 0 {
         println!("throughput       : n/a (no successful requests)");
     } else {
-        println!("throughput       : {:.0} req/s", 1000.0 / report.mean_ms.max(0.001));
+        println!(
+            "throughput       : {:.0} req/s",
+            1000.0 / report.mean_ms.max(0.001)
+        );
     }
     if report.errors == report.count && report.count > 0 {
         1
@@ -626,7 +645,12 @@ async fn bench(args: Vec<String>) -> i32 {
                     break;
                 }
                 let begin = Instant::now();
-                match client.get(url.as_str()).header("Authorization", auth.as_str()).send().await {
+                match client
+                    .get(url.as_str())
+                    .header("Authorization", auth.as_str())
+                    .send()
+                    .await
+                {
                     Ok(response) => {
                         if !response.status().is_success() {
                             errors.fetch_add(1, Ordering::Relaxed);

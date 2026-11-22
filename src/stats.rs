@@ -64,10 +64,7 @@ fn persist(cfg: &Config, entries: &[SystemStat]) {
 }
 
 pub fn history_snapshot() -> Vec<SystemStat> {
-    history()
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default()
+    history().lock().map(|g| g.clone()).unwrap_or_default()
 }
 
 /// Load persisted history and start the sampler loop.

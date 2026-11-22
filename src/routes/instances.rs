@@ -39,7 +39,9 @@ pub fn router() -> Router<SharedState> {
 }
 
 fn string_field(body: &Value, key: &str) -> Option<String> {
-    body.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+    body.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
 }
 
 fn env_from_value(value: Option<&Value>) -> HashMap<String, String> {
@@ -66,9 +68,11 @@ fn number_field(body: &Value, key: &str, default: i64) -> i64 {
         .unwrap_or(default)
 }
 
-async fn installer(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
-    let id = string_field(&body, "id")
-        .ok_or_else(|| ApiError::bad("Container ID is required."))?;
+async fn installer(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let id = string_field(&body, "id").ok_or_else(|| ApiError::bad("Container ID is required."))?;
     fsops::require_container_id(&id)?;
     let script = string_field(&body, "script")
         .ok_or_else(|| ApiError::bad("Script and Container are required."))?;
@@ -95,14 +99,18 @@ async fn installer(State(state): State<SharedState>, Json(body): Json<Value>) ->
         Err(err) => {
             log_error!("Error installing container {id}: {err}");
             state.set_install_state(&id, "failed");
-            Err(ApiError::internal(format!("Failed to install container {id}.")))
+            Err(ApiError::internal(format!(
+                "Failed to install container {id}."
+            )))
         }
     }
 }
 
-async fn install(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
-    let id = string_field(&body, "id")
-        .ok_or_else(|| ApiError::bad("Container ID is required."))?;
+async fn install(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let id = string_field(&body, "id").ok_or_else(|| ApiError::bad("Container ID is required."))?;
     fsops::require_container_id(&id)?;
     let image = string_field(&body, "image");
     let env = env_from_value(body.get("env"));
@@ -112,10 +120,7 @@ async fn install(State(state): State<SharedState>, Json(body): Json<Value>) -> A
 
     let outcome: ApiResult<()> = async {
         if let Some(image) = image.as_deref() {
-            state
-                .docker
-                .ensure_image(image, &id, &state.events)
-                .await?;
+            state.docker.ensure_image(image, &id, &state.events).await?;
         }
 
         if let Some(Value::Array(scripts)) = body.get("scripts") {
@@ -154,7 +159,9 @@ async fn install(State(state): State<SharedState>, Json(body): Json<Value>) -> A
         Err(err) => {
             log_error!("Error installing container {id}: {err}");
             state.set_install_state(&id, "failed");
-            Err(ApiError::internal(format!("Failed to install container {id}.")))
+            Err(ApiError::internal(format!(
+                "Failed to install container {id}."
+            )))
         }
     }
 }
@@ -240,7 +247,10 @@ async fn install_status(
     }
 }
 
-async fn start(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+async fn start(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
     let id = string_field(&body, "id")
         .ok_or_else(|| ApiError::bad("Container ID and Image are required."))?;
     fsops::require_container_id(&id)?;
@@ -260,12 +270,24 @@ async fn start(State(state): State<SharedState>, Json(body): Json<Value>) -> Api
 
     log_warn!(
         "Starting {id}: image={image} START={}",
-        env.get("START").map(|s| s.chars().take(120).collect::<String>()).unwrap_or_default()
+        env.get("START")
+            .map(|s| s.chars().take(120).collect::<String>())
+            .unwrap_or_default()
     );
 
     state
         .docker
-        .start_server(&id, &image, env, &ports, memory, cpu, &state.events)
+        .start_server(
+            crate::docker::StartRequest {
+                id: &id,
+                image: &image,
+                env,
+                ports: &ports,
+                memory_mb: memory,
+                cpu_percent: cpu,
+            },
+            &state.events,
+        )
         .await
         .map_err(|err| {
             log_error!("Error starting container {id}: {err}");
@@ -279,8 +301,7 @@ async fn start(State(state): State<SharedState>, Json(body): Json<Value>) -> Api
 }
 
 async fn stop(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
-    let id = string_field(&body, "id")
-        .ok_or_else(|| ApiError::bad("Container ID is required."))?;
+    let id = string_field(&body, "id").ok_or_else(|| ApiError::bad("Container ID is required."))?;
     let stop_cmd = string_field(&body, "stopCmd");
     state.events.emit(&id, "stopping", "Stopping server");
     state
@@ -299,8 +320,7 @@ async fn stop(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiR
 }
 
 async fn kill(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
-    let id = string_field(&body, "id")
-        .ok_or_else(|| ApiError::bad("Container ID is required."))?;
+    let id = string_field(&body, "id").ok_or_else(|| ApiError::bad("Container ID is required."))?;
     state.docker.kill(&id).await.map_err(|err| {
         log_error!("Error killing container {id}: {err}");
         ApiError::internal(format!("Failed to kill container {id}."))
@@ -314,7 +334,10 @@ async fn kill(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiR
     ))
 }
 
-async fn command(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+async fn command(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
     let id = string_field(&body, "id")
         .ok_or_else(|| ApiError::bad("Container ID and Command are required."))?;
     let command = string_field(&body, "command")
@@ -329,8 +352,7 @@ async fn delete_container(
     State(state): State<SharedState>,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let id = string_field(&body, "id")
-        .ok_or_else(|| ApiError::bad("Container ID is required."))?;
+    let id = string_field(&body, "id").ok_or_else(|| ApiError::bad("Container ID is required."))?;
     state.docker.delete_with_volume(&id).await.map_err(|err| {
         log_error!("Error deleting container {id}: {err}");
         ApiError::internal(format!("Failed to delete container {id}."))
@@ -409,15 +431,22 @@ fn absolute(data_dir: &Path, path: &str) -> PathBuf {
 fn ensure_within(root: &Path, candidate: &Path) -> ApiResult<()> {
     let root = fsops::normalize_path(&root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
     let resolved = if candidate.exists() {
-        fsops::normalize_path(&candidate.canonicalize().unwrap_or_else(|_| candidate.to_path_buf()))
+        fsops::normalize_path(
+            &candidate
+                .canonicalize()
+                .unwrap_or_else(|_| candidate.to_path_buf()),
+        )
     } else {
         let parent = candidate
             .parent()
-            .map(|p| {
-                fsops::normalize_path(&p.canonicalize().unwrap_or_else(|_| p.to_path_buf()))
-            })
+            .map(|p| fsops::normalize_path(&p.canonicalize().unwrap_or_else(|_| p.to_path_buf())))
             .unwrap_or_else(|| root.clone());
-        parent.join(candidate.file_name().map(|n| n.to_owned()).unwrap_or_default())
+        parent.join(
+            candidate
+                .file_name()
+                .map(|n| n.to_owned())
+                .unwrap_or_default(),
+        )
     };
     if !resolved.starts_with(&root) {
         return Err(ApiError::bad("Invalid backup path."));
@@ -425,12 +454,14 @@ fn ensure_within(root: &Path, candidate: &Path) -> ApiResult<()> {
     Ok(())
 }
 
-async fn backup(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
-    let id = string_field(&body, "id")
-        .ok_or_else(|| ApiError::bad("Container ID is required."))?;
+async fn backup(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let id = string_field(&body, "id").ok_or_else(|| ApiError::bad("Container ID is required."))?;
     fsops::require_container_id(&id)?;
-    let name = string_field(&body, "name")
-        .ok_or_else(|| ApiError::bad("Backup name is required."))?;
+    let name =
+        string_field(&body, "name").ok_or_else(|| ApiError::bad("Backup name is required."))?;
 
     let volume = state.docker.volume_path(&id);
     if !volume.exists() {
@@ -465,9 +496,11 @@ async fn backup(State(state): State<SharedState>, Json(body): Json<Value>) -> Ap
     })))
 }
 
-async fn restore(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
-    let id = string_field(&body, "id")
-        .ok_or_else(|| ApiError::bad("Container ID is required."))?;
+async fn restore(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let id = string_field(&body, "id").ok_or_else(|| ApiError::bad("Container ID is required."))?;
     fsops::require_container_id(&id)?;
     let backup_path = string_field(&body, "backupPath")
         .ok_or_else(|| ApiError::bad("Backup path is required."))?;
@@ -555,9 +588,8 @@ pub async fn file_response(path: &Path, content_type: &str) -> ApiResult<Respons
         .header(header::CONTENT_LENGTH, size)
         .header(
             header::CONTENT_DISPOSITION,
-            HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")).unwrap_or(
-                HeaderValue::from_static("attachment"),
-            ),
+            HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
+                .unwrap_or(HeaderValue::from_static("attachment")),
         )
         .body(Body::from_stream(stream))
         .map_err(|e| ApiError::internal(e.to_string()))?;

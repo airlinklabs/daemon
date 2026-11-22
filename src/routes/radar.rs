@@ -9,9 +9,9 @@ use serde_json::{json, Value};
 
 use crate::error::{ApiError, ApiResult};
 use crate::fsops;
+use crate::log_error;
 use crate::radar::{self, RadarScript, ZipOptions};
 use crate::state::SharedState;
-use crate::log_error;
 
 pub fn router() -> Router<SharedState> {
     Router::new()
@@ -33,13 +33,14 @@ async fn scan(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiR
 
     let data_dir = state.cfg.data_dir.clone();
     let id_owned = id.to_string();
-    let results = tokio::task::spawn_blocking(move || radar::scan_volume(&data_dir, &id_owned, &script))
-        .await
-        .map_err(|e| ApiError::internal(format!("scan task failed: {e}")))?
-        .map_err(|err| {
-            log_error!("Error scanning container: {err}");
-            ApiError::internal(format!("Failed to scan container: {err}"))
-        })?;
+    let results =
+        tokio::task::spawn_blocking(move || radar::scan_volume(&data_dir, &id_owned, &script))
+            .await
+            .map_err(|e| ApiError::internal(format!("scan task failed: {e}")))?
+            .map_err(|err| {
+                log_error!("Error scanning container: {err}");
+                ApiError::internal(format!("Failed to scan container: {err}"))
+            })?;
 
     Ok(Json(json!({
         "success": true,

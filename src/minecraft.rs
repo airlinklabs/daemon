@@ -242,16 +242,8 @@ pub async fn ping(host: &str, port: u16, timeout_ms: u64) -> Result<PingResult, 
 
     Ok(PingResult {
         players,
-        max_players: status
-            .players
-            .as_ref()
-            .and_then(|p| p.max)
-            .unwrap_or(0),
-        online_players: status
-            .players
-            .as_ref()
-            .and_then(|p| p.online)
-            .unwrap_or(0),
+        max_players: status.players.as_ref().and_then(|p| p.max).unwrap_or(0),
+        online_players: status.players.as_ref().and_then(|p| p.online).unwrap_or(0),
         description,
         version: status
             .version
@@ -286,4 +278,3 @@ fn flatten_description(value: &Value) -> String {
         _ => String::new(),
     }
 }
-

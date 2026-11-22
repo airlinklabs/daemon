@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 
 use crate::error::{ApiError, ApiResult};
 use crate::fsops;
-use crate::state::SharedState;
 use crate::log_error;
+use crate::state::SharedState;
 
 pub fn router() -> Router<SharedState> {
     Router::new()
@@ -26,10 +26,15 @@ fn id_from(body: &Value) -> ApiResult<String> {
     Ok(id.to_string())
 }
 
-async fn create(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+async fn create(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
     let id = id_from(&body)?;
     match state.sftp.generate(&id).await {
-        Ok(credential) => Ok(Json(serde_json::to_value(credential).unwrap_or(Value::Null))),
+        Ok(credential) => Ok(Json(
+            serde_json::to_value(credential).unwrap_or(Value::Null),
+        )),
         Err(err) => {
             log_error!("SFTP credential generation failed for {id}: {err}");
             Err(ApiError::internal(err.message().to_string()))
@@ -37,7 +42,10 @@ async fn create(State(state): State<SharedState>, Json(body): Json<Value>) -> Ap
     }
 }
 
-async fn revoke(State(state): State<SharedState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+async fn revoke(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
     let id = id_from(&body)?;
     state.sftp.revoke_for_container(&id).await;
     Ok(Json(json!({ "message": "SFTP credentials revoked." })))

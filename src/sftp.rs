@@ -116,9 +116,7 @@ impl SftpManager {
             map.insert(key, session);
         }
 
-        log_info!(
-            "SFTP session started for container {container_id}: user={username} port={port}"
-        );
+        log_info!("SFTP session started for container {container_id}: user={username} port={port}");
 
         Ok(SftpCredential {
             username,
@@ -162,7 +160,10 @@ async fn revoke_inner(
 
     let _ = docker
         .client
-        .stop_container(&session.sftp_container, Some(bollard::container::StopContainerOptions { t: 3 }))
+        .stop_container(
+            &session.sftp_container,
+            Some(bollard::container::StopContainerOptions { t: 3 }),
+        )
         .await;
     let _ = docker
         .client
@@ -186,9 +187,14 @@ fn generate_username(container_id: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(container_id.as_bytes());
-    hasher.update(chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0).to_le_bytes());
+    hasher.update(
+        chrono::Utc::now()
+            .timestamp_nanos_opt()
+            .unwrap_or(0)
+            .to_le_bytes(),
+    );
     let digest = hasher.finalize();
-    format!("{SFTP_USER_PREFIX}{}", hex::encode(digest)[..8].to_string())
+    format!("{SFTP_USER_PREFIX}{}", &hex::encode(digest)[..8])
 }
 
 fn generate_password() -> String {

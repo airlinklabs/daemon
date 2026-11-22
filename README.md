@@ -21,7 +21,7 @@ airlinkd dev watch  # developer CLI: rebuild + restart on change
 | Deploy | clone + install + pm2 | download `airlinkd.exe`, run |
 | Platforms | Linux first, Windows patched at runtime | Linux, macOS, Windows first-class |
 | File sandbox | native addons (`secure_open`, `rename_at`) | portable path resolver, `O_NOFOLLOW` on unix |
-| Archives | shells out to `unzip`/`tar`/`7z`/WinRAR/explorer | pure Rust zip/tar/gzip |
+| Archives | shells out to `unzip`/`tar`/`7z`/WinRAR/explorer | pure Rust zip/tar/gzip/7z |
 | File listing | re-reads `fileSpecifier.json` per entry | extension categories loaded once |
 | Stats | `os-utils` sampling per request | timer-sampled, lock-free reads |
 | Container state | Docker event stream | Docker event stream + in-memory map |
@@ -95,7 +95,7 @@ platform-optimised shortcuts; `off` is the fastest path on unix.
 | Archives | pure Rust | pure Rust | pure Rust |
 | Path separators | `/` and `\` both accepted | same | same |
 | File names | Windows reserved names rejected on all platforms | same | same |
-| External tools | only for rar/7z | only for rar/7z | only for rar/7z |
+| External tools | rar only (auto-found UnRAR/7-Zip/unar) | rar only | rar only |
 
 What this means in practice:
 
@@ -103,8 +103,10 @@ What this means in practice:
   node and they resolve correctly.
 - `volumes/<id>` is bind-mounted into containers the way Docker Desktop
   expects on Windows and macOS.
-- Backups, zips, unzips and radar bundles are produced identically on all
-  three platforms — no `unzip`, `tar`, WinRAR or `explorer.exe` dependency.
+- Backups, zips, unzips, 7z extraction and radar bundles are produced
+  identically on all three platforms — no `unzip`, `tar`, WinRAR or
+  `explorer.exe` dependency. Only `.rar` needs a host tool (UnRAR, 7-Zip or
+  `unar`), which is located in the usual install paths as well as on `PATH`.
 - `.tar.gz` restore, `zip` extraction and radar zips all refuse entries that
   escape the target directory.
 
@@ -241,6 +243,27 @@ curl -s http://127.0.0.1:3002/stats \
   -H "X-Airlink-Timestamp: 1760000000" \
   -H "X-Airlink-Signature: ⋯"
 ```
+
+---
+
+## Testing
+
+```bash
+cargo test                 # 22 unit + HTTP-level tests, no Docker required
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+The suite boots the real router on a loopback port and drives it over HTTP, so
+the checks cover the same middleware the panel hits: basic auth, HMAC
+(valid/tampered/stale/strict), IP allowlist, rate limiting, media types,
+filesystem CRUD + zips, path-traversal refusals, backups/restore, native 7z
+and tar.gz round-trips, and the Minecraft status ping against a fake server.
+No Docker daemon is needed; container endpoints that require it are exercised
+by hand.
+
+`.github/workflows/ci.yml` runs those checks on Linux, macOS and Windows for
+every push and pull request, so all three platform builds are verified.
 
 ---
 

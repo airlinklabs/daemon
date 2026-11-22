@@ -16,6 +16,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::error::{ApiError, ApiResult};
+use crate::fsops;
 
 const SKIP_DIRS: [&str; 1] = ["node_modules"];
 
@@ -107,7 +108,11 @@ pub fn create_zip(archive_path: &Path, sources: &[(PathBuf, String)]) -> ApiResu
                 let inner = if rel.as_os_str().is_empty() {
                     name.clone()
                 } else {
-                    format!("{}/{}", name.trim_end_matches('/'), rel.to_string_lossy().replace('\\', "/"))
+                    format!(
+                        "{}/{}",
+                        name.trim_end_matches('/'),
+                        rel.to_string_lossy().replace('\\', "/")
+                    )
                 };
                 if entry.file_type().is_dir() {
                     writer.add_directory(inner, zip_options(9))?;
@@ -186,35 +191,184 @@ pub fn detect(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// Extract an archive, falling back to an external tool for rar/7z only.
+/// Extract an archive. zip/tar/tar.gz/7z are handled natively; only rar
+/// relies on an external unrar/7-Zip/unar binary.
 pub fn extract_any(path: &Path, target: &Path) -> ApiResult<()> {
     match detect(path) {
         Some("zip") => extract_zip(path, target),
         Some("tar") => extract_tar(path, target, false),
         Some("gzip") => extract_tar(path, target, true),
-        Some("rar") | Some("7z") => extract_external(path, target),
+        Some("7z") => extract_7z(path, target),
+        Some("rar") => extract_external(path, target),
         _ => Err(ApiError::bad("The archive type is not supported.")),
     }
 }
 
-fn extract_external(path: &Path, target: &Path) -> ApiResult<()> {
-    let candidates: &[(&str, &[&str])] = &[
-        ("7z", &["x", "-y", "-o"]),
-        ("7zz", &["x", "-y", "-o"]),
-        ("unar", &["-o"]),
-    ];
-    for (bin, prefix) in candidates {
-        let mut args: Vec<String> = prefix.iter().map(|s| s.to_string()).collect();
-        if let Some(last) = args.last_mut() {
-            if last.ends_with("-o") {
-                last.push_str(&target.to_string_lossy());
-                args.push(path.to_string_lossy().to_string());
+/// Native 7z extraction (pure Rust). Entry names go through the same sandbox
+/// resolver as the filesystem API, so a hostile archive cannot write outside
+/// the destination directory.
+fn extract_7z(path: &Path, target: &Path) -> ApiResult<()> {
+    fs::create_dir_all(target)?;
+    let mut reader = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
+        .map_err(|e| ApiError::bad(format!("Invalid 7z archive: {e}")))?;
+
+    let base = target.to_path_buf();
+    let mut failure: Option<String> = None;
+    reader
+        .for_each_entries(|entry, input| {
+            if failure.is_some() {
+                return Ok(false);
+            }
+            let name = entry.name().to_string();
+            let destination = match fsops::resolve_in_base(&base, &name, false) {
+                Ok(destination) => destination,
+                Err(_) => {
+                    failure = Some(format!("Refusing unsafe 7z entry: {name}"));
+                    return Ok(false);
+                }
+            };
+            let result = (|| -> std::io::Result<()> {
+                if entry.is_directory() {
+                    fs::create_dir_all(&destination)
+                } else {
+                    if let Some(parent) = destination.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    let mut output = File::create(&destination)?;
+                    std::io::copy(input, &mut output)?;
+                    Ok(())
+                }
+            })();
+            match result {
+                Ok(()) => Ok(true),
+                Err(err) => {
+                    failure = Some(format!("Failed to extract {name}: {err}"));
+                    Ok(false)
+                }
+            }
+        })
+        .map_err(|e| ApiError::bad(format!("Failed to extract 7z archive: {e}")))?;
+
+    if let Some(message) = failure {
+        return Err(ApiError::bad(message));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ToolStyle {
+    /// `7z x -y -o<dest> <archive>`
+    SevenZip,
+    /// `unar -o <dest> -f <archive>`
+    Unar,
+    /// `unrar x -o+ -y <archive> <dest>/`
+    Unrar,
+    /// `unrar-free -x <archive> <dest>`
+    UnrarFree,
+}
+
+/// Candidate extractors: PATH names first, then the usual install locations
+/// for Windows, macOS and Linux so a stock 7-Zip/WinRAR install is found even
+/// when the daemon does not inherit an updated PATH.
+fn external_tools() -> Vec<(PathBuf, ToolStyle)> {
+    let mut tools: Vec<(PathBuf, ToolStyle)> = [
+        ("7z", ToolStyle::SevenZip),
+        ("7zz", ToolStyle::SevenZip),
+        ("7za", ToolStyle::SevenZip),
+        ("unar", ToolStyle::Unar),
+        ("unrar", ToolStyle::Unrar),
+        ("unrar-free", ToolStyle::UnrarFree),
+    ]
+    .iter()
+    .map(|(name, style)| (PathBuf::from(name), *style))
+    .collect();
+
+    #[cfg(windows)]
+    {
+        for path in [
+            r"C:\Program Files\7-Zip\7z.exe",
+            r"C:\Program Files (x86)\7-Zip\7z.exe",
+            r"C:\Program Files\WinRAR\UnRAR.exe",
+            r"C:\Program Files (x86)\WinRAR\UnRAR.exe",
+        ] {
+            let style = if path.contains("UnRAR") {
+                ToolStyle::Unrar
             } else {
-                args.push(target.to_string_lossy().to_string());
-                args.push(path.to_string_lossy().to_string());
+                ToolStyle::SevenZip
+            };
+            if Path::new(path).exists() {
+                tools.push((PathBuf::from(path), style));
             }
         }
-        if std::process::Command::new(bin)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for (path, style) in [
+            ("/opt/homebrew/bin/7zz", ToolStyle::SevenZip),
+            ("/usr/local/bin/7zz", ToolStyle::SevenZip),
+            ("/opt/homebrew/bin/unar", ToolStyle::Unar),
+            ("/usr/local/bin/unar", ToolStyle::Unar),
+            ("/opt/homebrew/bin/unrar", ToolStyle::Unrar),
+            ("/usr/local/bin/unrar", ToolStyle::Unrar),
+            ("/usr/bin/unar", ToolStyle::Unar),
+        ] {
+            if Path::new(path).exists() {
+                tools.push((PathBuf::from(path), style));
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for (path, style) in [
+            ("/usr/bin/7z", ToolStyle::SevenZip),
+            ("/usr/bin/7zz", ToolStyle::SevenZip),
+            ("/usr/local/bin/7z", ToolStyle::SevenZip),
+            ("/usr/bin/unar", ToolStyle::Unar),
+            ("/usr/bin/unrar", ToolStyle::Unrar),
+        ] {
+            if Path::new(path).exists() {
+                tools.push((PathBuf::from(path), style));
+            }
+        }
+    }
+
+    tools
+}
+
+fn extract_external(path: &Path, target: &Path) -> ApiResult<()> {
+    fs::create_dir_all(target)?;
+    let target_str = target.to_string_lossy().to_string();
+
+    for (binary, style) in external_tools() {
+        let args: Vec<String> = match style {
+            ToolStyle::SevenZip => vec![
+                "x".to_string(),
+                "-y".to_string(),
+                format!("-o{target_str}"),
+                path.to_string_lossy().to_string(),
+            ],
+            ToolStyle::Unar => vec![
+                "-o".to_string(),
+                target_str.clone(),
+                "-f".to_string(),
+                path.to_string_lossy().to_string(),
+            ],
+            ToolStyle::Unrar => vec![
+                "x".to_string(),
+                "-o+".to_string(),
+                "-y".to_string(),
+                path.to_string_lossy().to_string(),
+                format!("{}/", target_str.trim_end_matches(['/', '\\'])),
+            ],
+            ToolStyle::UnrarFree => vec![
+                "-x".to_string(),
+                path.to_string_lossy().to_string(),
+                target_str.clone(),
+            ],
+        };
+        if std::process::Command::new(&binary)
             .args(&args)
             .output()
             .map(|o| o.status.success())
@@ -223,8 +377,9 @@ fn extract_external(path: &Path, target: &Path) -> ApiResult<()> {
             return Ok(());
         }
     }
+
     Err(ApiError::bad(
-        "The archive type is not supported: install 7-Zip to extract rar/7z archives.",
+        "The archive type is not supported: rar extraction needs UnRAR, 7-Zip or unar installed on the host.",
     ))
 }
 
