@@ -12,6 +12,7 @@ import { errorHandler } from "../utils/errorHandler";
 import { initializeWebSocketServer, closeAllWebSocketConnections } from "../handlers/instances/initializeWebSocket";
 import { init } from "./init";
 import { initLogger, getCurrentStats, saveStats } from '../handlers/stats';
+import { reconcileSftpContainers, shutdown as shutdownSftp } from '../handlers/sftp/sftpManager';
 import logger from '../utils/logger';
 
 const app: Application = express();
@@ -32,6 +33,10 @@ async function gracefulShutdown(signal: string): Promise<void> {
     // Close all WebSocket connections
     logger.debug('Closing WebSocket connections...');
     closeAllWebSocketConnections();
+
+    // Stop active SFTP containers
+    logger.debug('Shutting down SFTP manager...');
+    await shutdownSftp();
 
     // Save current stats before shutdown
     logger.debug('Saving system stats...');
@@ -76,6 +81,7 @@ process.on('unhandledRejection', (reason, promise) => {
     initLogger();
     await init();
     await (await import('../handlers/instances/containerState')).initContainerStateMap();
+    await reconcileSftpContainers();
     
     app.use(bodyParser.json({
       limit: '100mb'

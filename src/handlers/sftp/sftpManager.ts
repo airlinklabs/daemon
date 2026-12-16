@@ -25,6 +25,9 @@ interface ActiveSession {
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const SFTP_IMAGE = "atmoz/sftp";
 const SFTP_USER_PREFIX = "alsftp_";
+const SFTP_CONTAINER_PREFIX = "alsftp_";
+const SFTP_LABEL_KEY = "airlink.sftp";
+const SFTP_EXPIRES_AT_LABEL = "airlink.sftp.expiresAt";
 const PORT_RANGE_START = 3003;
 const PORT_RANGE_END = 4000;
 
@@ -34,6 +37,7 @@ const BLOCKED_PORTS = new Set([
 ]);
 
 const activeSessions = new Map<string, ActiveSession>();
+const pendingContainers = new Set<string>();
 
 function sanitizeContainerId(id: string): boolean {
   return /^[a-zA-Z0-9_-]{1,64}$/.test(id);
@@ -104,7 +108,8 @@ async function startSftpContainer(
   username: string,
   password: string,
   volumePath: string,
-  port: number
+  port: number,
+  expiresAt: number
 ): Promise<void> {
   try {
     await docker.getContainer(containerName).remove({ force: true });
@@ -118,6 +123,10 @@ async function startSftpContainer(
     name: containerName,
     Image: SFTP_IMAGE,
     Cmd: [`${username}:${password}:::upload`],
+    Labels: {
+      [SFTP_LABEL_KEY]: "true",
+      [SFTP_EXPIRES_AT_LABEL]: String(expiresAt),
+    },
     HostConfig: {
       Binds: [`${volumePath}:/home/${username}/upload`],
       PortBindings: {
@@ -130,12 +139,18 @@ async function startSftpContainer(
   await container.start();
 }
 
-async function stopSftpContainer(containerName: string): Promise<void> {
+async function stopSftpContainer(containerIdOrName: string): Promise<void> {
   try {
-    const container = docker.getContainer(containerName);
+    const container = docker.getContainer(containerIdOrName);
     await container.stop({ t: 3 });
   } catch {
-    // already gone
+    // already gone or not running
+  }
+  try {
+    const container = docker.getContainer(containerIdOrName);
+    await container.remove({ force: true });
+  } catch {
+    // already removed (e.g. AutoRemove) or didn't exist
   }
 }
 
@@ -166,10 +181,22 @@ export async function generateCredential(containerId: string): Promise<SftpCrede
   const port = await allocatePort();
   const username = generateUsername(containerId);
   const password = generatePassword();
-  const sftpContainerName = `alsftp_${containerId}`;
+  const sftpContainerName = `${SFTP_CONTAINER_PREFIX}${containerId}`;
   const expiresAt = Date.now() + SESSION_TTL_MS;
 
-  await startSftpContainer(sftpContainerName, username, password, volumePath, port);
+  pendingContainers.add(sftpContainerName);
+  try {
+    await startSftpContainer(
+      sftpContainerName,
+      username,
+      password,
+      volumePath,
+      port,
+      expiresAt
+    );
+  } finally {
+    pendingContainers.delete(sftpContainerName);
+  }
 
   const timer = scheduleExpiry(existingKey, SESSION_TTL_MS);
 
@@ -215,13 +242,77 @@ export function getActiveSessionCount(): number {
   return activeSessions.size;
 }
 
-export async function cleanupExpiredSessions(): Promise<void> {
+export async function reconcileSftpContainers(): Promise<void> {
   const now = Date.now();
+
   for (const [key, session] of activeSessions.entries()) {
     if (session.expiresAt <= now) {
       await revokeCredential(key);
     }
   }
+
+  try {
+    const containers = await docker.listContainers({ all: true });
+    const trackedNames = new Set(
+      Array.from(activeSessions.values()).map((s) => s.sftpContainerName)
+    );
+
+    for (const containerInfo of containers) {
+      const name = (containerInfo.Names?.[0] || "").replace(/^\//, "");
+      const hasLabel = containerInfo.Labels?.[SFTP_LABEL_KEY] === "true";
+      const hasPrefix = name.startsWith(SFTP_CONTAINER_PREFIX);
+
+      if (!hasLabel && !hasPrefix) continue;
+      if (pendingContainers.has(name)) continue;
+
+      const expiresAtRaw = containerInfo.Labels?.[SFTP_EXPIRES_AT_LABEL];
+      const expiresAt = expiresAtRaw ? Number(expiresAtRaw) : NaN;
+      const isExpired = !Number.isFinite(expiresAt) || expiresAt <= now;
+      const isOrphaned = !trackedNames.has(name);
+
+      if (isOrphaned || isExpired) {
+        logger.info(
+          `Removing ${isOrphaned ? "orphaned" : "expired"} SFTP container ${name || containerInfo.Id}`
+        );
+        await stopSftpContainer(containerInfo.Id);
+      }
+    }
+  } catch (error) {
+    logger.error("Failed to reconcile SFTP containers:", error);
+  }
 }
 
-setInterval(cleanupExpiredSessions, 60 * 60 * 1000);
+export async function cleanupExpiredSessions(): Promise<void> {
+  await reconcileSftpContainers();
+}
+
+let cleanupInterval: NodeJS.Timeout | null = setInterval(
+  reconcileSftpContainers,
+  60 * 60 * 1000
+);
+
+export async function shutdown(): Promise<void> {
+  if (cleanupInterval) {
+    clearInterval(cleanupInterval);
+    cleanupInterval = null;
+  }
+
+  const keys = Array.from(activeSessions.keys());
+  await Promise.allSettled(keys.map((key) => revokeCredential(key)));
+
+  try {
+    const containers = await docker.listContainers({ all: true });
+    const sftpContainers = containers.filter((c) => {
+      const name = (c.Names?.[0] || "").replace(/^\//, "");
+      return (
+        c.Labels?.[SFTP_LABEL_KEY] === "true" ||
+        name.startsWith(SFTP_CONTAINER_PREFIX)
+      );
+    });
+    await Promise.allSettled(
+      sftpContainers.map((c) => stopSftpContainer(c.Id))
+    );
+  } catch (error) {
+    logger.error("Error cleaning up SFTP containers during shutdown:", error);
+  }
+}
