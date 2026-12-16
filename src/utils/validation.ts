@@ -183,6 +183,42 @@ export interface ValidatedUrlResult {
     addresses: ValidatedAddress[];
 }
 
+export async function validatePublicHost(rawHost: string): Promise<ValidatedAddress[]> {
+    if (!rawHost || typeof rawHost !== 'string') {
+        throw new Error("Invalid host: host must be a non-empty string.");
+    }
+
+    const hostname = rawHost.trim().replace(/^\[|\]$/g, "");
+    if (!hostname) {
+        throw new Error("Invalid host: missing hostname.");
+    }
+
+    const bareIp = hostname.includes('%') ? hostname.split('%')[0] : hostname;
+    const ipFamily = net.isIP(bareIp);
+    if (ipFamily !== 0) {
+        if (isBlockedIp(bareIp)) {
+            throw new Error(`Blocked IP address: ${hostname}`);
+        }
+        return [{ address: bareIp, family: ipFamily as 4 | 6 }];
+    }
+
+    const addresses = await dns.promises.lookup(hostname, { all: true });
+    if (!addresses || addresses.length === 0) {
+        throw new Error(`DNS resolution returned no addresses for ${hostname}`);
+    }
+
+    for (const entry of addresses) {
+        if (isBlockedIp(entry.address)) {
+            throw new Error(`Host resolves to blocked IP address: ${entry.address}`);
+        }
+    }
+
+    return addresses.map((entry) => ({
+        address: entry.address,
+        family: entry.family === 6 ? 6 : 4,
+    }));
+}
+
 export async function validatePublicUrl(rawUrl: string): Promise<ValidatedUrlResult> {
     if (!rawUrl || typeof rawUrl !== 'string') {
         throw new Error("Invalid URL: URL must be a non-empty string.");
@@ -199,38 +235,10 @@ export async function validatePublicUrl(rawUrl: string): Promise<ValidatedUrlRes
         throw new Error(`Unsupported URL protocol: ${url.protocol}`);
     }
 
-    const hostname = url.hostname.replace(/^\[|\]$/g, "");
-    if (!hostname) {
-        throw new Error("Invalid URL: missing hostname.");
-    }
-
-    const ipFamily = net.isIP(hostname);
-    if (ipFamily !== 0) {
-        if (isBlockedIp(hostname)) {
-            throw new Error(`Blocked IP address: ${hostname}`);
-        }
-        return {
-            url,
-            addresses: [{ address: hostname, family: ipFamily as 4 | 6 }],
-        };
-    }
-
-    const addresses = await dns.promises.lookup(hostname, { all: true });
-    if (!addresses || addresses.length === 0) {
-        throw new Error(`DNS resolution returned no addresses for ${hostname}`);
-    }
-
-    for (const entry of addresses) {
-        if (isBlockedIp(entry.address)) {
-            throw new Error(`URL resolves to blocked IP address: ${entry.address}`);
-        }
-    }
+    const addresses = await validatePublicHost(url.hostname);
 
     return {
         url,
-        addresses: addresses.map((entry) => ({
-            address: entry.address,
-            family: entry.family === 6 ? 6 : 4,
-        })),
+        addresses,
     };
 }
