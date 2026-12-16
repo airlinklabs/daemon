@@ -18,7 +18,7 @@ const sanitizePath = async (
   const fullPath = path.join(base, relativePath);
 
   const relative = path.relative(base, fullPath);
-  if (!fullPath.startsWith(base)) {
+  if (fullPath !== base && !fullPath.startsWith(base + path.sep)) {
     throw new Error("Invalid path: Directory traversal is not allowed.");
   }
 
@@ -514,9 +514,24 @@ router.post("/fs/create-empty-file", async (req: Request, res: Response) => {
     return;
   }
 
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
+    return;
+  }
+
   if (!fileName) {
     logger.warn("Create empty file error: File name is required");
     res.status(400).json({ error: "File name is required." });
+    return;
+  }
+
+  if (!validateFileName(fileName)) {
+    res.status(400).json({ error: "Invalid file name." });
+    return;
+  }
+
+  if (!validatePath(relativePath)) {
+    res.status(400).json({ error: "Invalid file path." });
     return;
   }
 
@@ -579,9 +594,24 @@ router.post("/fs/append-file", async (req: Request, res: Response) => {
     return;
   }
 
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
+    return;
+  }
+
   if (!fileName) {
     logger.warn("Append file error: File name is required");
     res.status(400).json({ error: "File name is required." });
+    return;
+  }
+
+  if (!validateFileName(fileName)) {
+    res.status(400).json({ error: "Invalid file name." });
+    return;
+  }
+
+  if (!validatePath(relativePath)) {
+    res.status(400).json({ error: "Invalid file path." });
     return;
   }
 
