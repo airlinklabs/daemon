@@ -30,7 +30,11 @@ interface ScanResult {
 export const scanVolume = async (id: string, script: RadarScript): Promise<ScanResult[]> => {
   try {
     logger.info(`Starting radar scan on volume ${id} using script: ${script.name}`);
-    const baseDirectory = path.resolve(`volumes/${id}`);
+    const volumesRoot = path.resolve('volumes');
+    const baseDirectory = path.resolve(volumesRoot, id);
+    if (!baseDirectory.startsWith(volumesRoot + path.sep)) {
+      throw new Error(`Invalid container ID: ${id}`);
+    }
     const results: ScanResult[] = [];
 
     try {

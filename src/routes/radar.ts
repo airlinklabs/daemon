@@ -9,8 +9,13 @@ const router = Router();
 router.post('/radar/scan', async (req: Request, res: Response) => {
     const { id, script } = req.body;
 
-    if (!id || !script) {
+    if (!id || typeof id !== 'string' || !script) {
         res.status(400).json({ error: 'Container ID and script are required.' });
+        return;
+    }
+
+    if (!validateContainerId(id)) {
+        res.status(400).json({ error: 'Invalid container ID format.' });
         return;
     }
 
