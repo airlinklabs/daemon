@@ -452,6 +452,60 @@ router.get("/container/stats", async (req: Request, res: Response) => {
   }
 });
 
+const DISALLOWED_TAR_TYPES = new Set([
+  "SymbolicLink",
+  "Link",
+  "BlockDevice",
+  "CharacterDevice",
+  "FIFO",
+]);
+
+const isAllowedTarEntry = (entry: fs.Stats | { type?: string }): boolean => {
+  if ("type" in entry && typeof entry.type === "string") {
+    return !DISALLOWED_TAR_TYPES.has(entry.type);
+  }
+  if ("isSymbolicLink" in entry && typeof entry.isSymbolicLink === "function") {
+    return !(
+      entry.isSymbolicLink() ||
+      entry.isBlockDevice() ||
+      entry.isCharacterDevice() ||
+      entry.isFIFO()
+    );
+  }
+  return true;
+};
+
+type BackupPathValidationResult =
+  | { ok: true; path: string }
+  | { ok: false; status: number; error: string };
+
+const resolveValidatedBackupPath = (
+  backupPath: string,
+  containerId?: string
+): BackupPathValidationResult => {
+  const allowedDir = containerId
+    ? path.resolve("backups", containerId)
+    : path.resolve("backups");
+  const resolvedBackupPath = path.resolve(backupPath);
+
+  if (!resolvedBackupPath.startsWith(allowedDir + path.sep)) {
+    return { ok: false, status: 400, error: "Invalid backup path." };
+  }
+
+  if (!fs.existsSync(allowedDir) || !fs.existsSync(resolvedBackupPath)) {
+    return { ok: false, status: 404, error: "Backup file not found." };
+  }
+
+  const realAllowedDir = fs.realpathSync(allowedDir);
+  const realBackupPath = fs.realpathSync(resolvedBackupPath);
+
+  if (!realBackupPath.startsWith(realAllowedDir + path.sep)) {
+    return { ok: false, status: 400, error: "Invalid backup path." };
+  }
+
+  return { ok: true, path: realBackupPath };
+};
+
 router.post("/container/backup", async (req: Request, res: Response) => {
   const { id, name } = req.body;
 
@@ -494,7 +548,10 @@ router.post("/container/backup", async (req: Request, res: Response) => {
         gzip: true,
         file: backupPath,
         cwd: volumePath,
-        filter: (filePath) => {
+        filter: (filePath, entry) => {
+          if (!isAllowedTarEntry(entry)) {
+            return false;
+          }
           let normalizedPath = filePath.split(path.sep).join("/");
           if (normalizedPath.startsWith("./")) {
             normalizedPath = normalizedPath.slice(2);
@@ -555,20 +612,13 @@ router.post("/container/restore", async (req: Request, res: Response) => {
     return;
   }
 
-  // Constrain backup path to the backups directory for this container
-  const allowedBackupsDir = path.resolve("backups", id);
-  const fullBackupPath = path.resolve(backupPath);
-
-  if (!fullBackupPath.startsWith(allowedBackupsDir + path.sep)) {
-    res.status(400).json({ error: "Invalid backup path." });
-    return;
-  }
-
   try {
-    if (!fs.existsSync(fullBackupPath)) {
-      res.status(404).json({ error: "Backup file not found." });
+    const validatedBackup = resolveValidatedBackupPath(backupPath, id);
+    if (!validatedBackup.ok) {
+      res.status(validatedBackup.status).json({ error: validatedBackup.error });
       return;
     }
+    const fullBackupPath = validatedBackup.path;
 
     const volumePath = path.resolve(`volumes/${id}`);
 
@@ -593,6 +643,7 @@ router.post("/container/restore", async (req: Request, res: Response) => {
     await tar_extract({
       file: fullBackupPath,
       cwd: volumePath,
+      filter: (_entryPath, entry) => isAllowedTarEntry(entry),
     });
 
     logger.debug(`Backup restored successfully to container ${id}`);
@@ -619,19 +670,13 @@ router.delete("/container/backup", async (req: Request, res: Response) => {
     return;
   }
 
-  const allowedBackupsRoot = path.resolve("backups");
-  const fullBackupPath = path.resolve(backupPath);
-
-  if (!fullBackupPath.startsWith(allowedBackupsRoot + path.sep)) {
-    res.status(400).json({ error: "Invalid backup path." });
-    return;
-  }
-
   try {
-    if (!fs.existsSync(fullBackupPath)) {
-      res.status(404).json({ error: "Backup file not found." });
+    const validatedBackup = resolveValidatedBackupPath(backupPath);
+    if (!validatedBackup.ok) {
+      res.status(validatedBackup.status).json({ error: validatedBackup.error });
       return;
     }
+    const fullBackupPath = validatedBackup.path;
 
     fs.unlinkSync(fullBackupPath);
     logger.debug(`Backup file deleted: ${fullBackupPath}`);
@@ -660,19 +705,13 @@ router.get(
       return;
     }
 
-    const allowedBackupsRoot = path.resolve("backups");
-    const fullBackupPath = path.resolve(backupPath);
-
-    if (!fullBackupPath.startsWith(allowedBackupsRoot + path.sep)) {
-      res.status(400).json({ error: "Invalid backup path." });
-      return;
-    }
-
     try {
-      if (!fs.existsSync(fullBackupPath)) {
-        res.status(404).json({ error: "Backup file not found." });
+      const validatedBackup = resolveValidatedBackupPath(backupPath);
+      if (!validatedBackup.ok) {
+        res.status(validatedBackup.status).json({ error: validatedBackup.error });
         return;
       }
+      const fullBackupPath = validatedBackup.path;
 
       const fileName = path.basename(fullBackupPath);
       res.setHeader(
