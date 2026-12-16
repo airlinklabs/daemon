@@ -1,23 +1,72 @@
+import crypto from 'crypto';
 import { IncomingMessage, Server as HttpServer } from 'http';
-import WebSocket, { Server } from 'ws';
+import WebSocket, { Server, VerifyClientCallbackAsync } from 'ws';
 import { attachToContainerWithWS } from './attach';
 import { getContainerStats, getContainerState } from './utils';
 import { sendCommandToContainer } from './command';
 import { onContainerEvent } from './eventBus';
 import { isContainerRunning } from './containerState';
 import { validateContainerId } from '../../utils/validation';
+import { isIpAllowed, normaliseIp } from '../../app/middleware';
 import config from "../../utils/config";
 import logger from "../../utils/logger";
 
 // Store all active WebSocket connections
 const activeConnections: Set<WebSocket> = new Set();
 
+// Per-IP WebSocket connection rate limiter (60 handshakes / minute)
+const WS_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const WS_RATE_LIMIT_MAX = 60;
+const wsRateLimitMap = new Map<string, { count: number; resetAt: number }>();
+
+function isValidAuthKey(provided: unknown, expected: string): boolean {
+    if (typeof provided !== 'string') return false;
+    const providedBuf = Buffer.from(provided, 'utf8');
+    const expectedBuf = Buffer.from(expected, 'utf8');
+    if (providedBuf.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(providedBuf, expectedBuf);
+}
+
+const verifyWebSocketClient: VerifyClientCallbackAsync = (info, callback) => {
+    const clientIp = info.req.socket?.remoteAddress || '';
+    const normalisedIp = normaliseIp(clientIp);
+
+    if (!isIpAllowed(clientIp)) {
+        logger.warn(`Blocked WebSocket connection from ${normalisedIp} — not in ALLOWED_IPS`);
+        callback(false, 403, 'Access denied');
+        return;
+    }
+
+    const now = Date.now();
+    if (wsRateLimitMap.size > 1000) {
+        for (const [ip, entry] of wsRateLimitMap) {
+            if (now >= entry.resetAt) {
+                wsRateLimitMap.delete(ip);
+            }
+        }
+    }
+
+    const rateKey = normalisedIp || 'unknown';
+    const existing = wsRateLimitMap.get(rateKey);
+    if (!existing || now >= existing.resetAt) {
+        wsRateLimitMap.set(rateKey, { count: 1, resetAt: now + WS_RATE_LIMIT_WINDOW_MS });
+    } else {
+        existing.count += 1;
+        if (existing.count > WS_RATE_LIMIT_MAX) {
+            logger.warn(`Rate-limited WebSocket connection from ${rateKey}`);
+            callback(false, 429, 'Too many requests');
+            return;
+        }
+    }
+
+    callback(true);
+};
 
 // WebSocket server instance
 let webSocketServer: Server | null = null;
 
 export const initializeWebSocketServer = (server: HttpServer): void => {
-    webSocketServer = new Server({ server });
+    webSocketServer = new Server({ server, verifyClient: verifyWebSocketClient });
 
     webSocketServer.on('connection', (ws: WebSocket, req: IncomingMessage) => {
         // Add connection to active connections set
@@ -62,7 +111,7 @@ export const initializeWebSocketServer = (server: HttpServer): void => {
                 return;
             }
 
-            if (msg.event === 'auth' && msg.args && msg.args[0] === config.key) {
+            if (msg.event === 'auth' && Array.isArray(msg.args) && isValidAuthKey(msg.args[0], config.key)) {
                 if (!isAuthenticated) {
                     isAuthenticated = true;
                     if (config.DEBUG) {
