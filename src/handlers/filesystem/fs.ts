@@ -35,8 +35,9 @@ export const sanitizePath = (
     fs.constants.O_RDONLY | fs.constants.O_DIRECTORY
   );
 
+  let fd = -1;
   try {
-    const fd = fsN.existsSync(fullPath)
+    fd = fsN.existsSync(fullPath)
       ? openAtAddon(
           basefd,
           relativePath,
@@ -57,8 +58,15 @@ export const sanitizePath = (
       throw new Error("Invalid path: escapes base directory");
     }
 
-    return { fd, resolvedPath };
+    return { fd: -1, resolvedPath };
   } finally {
+    if (fd !== -1) {
+      try {
+        fsN.closeSync(fd);
+      } catch {
+        // Ignore close errors if fd is already invalid
+      }
+    }
     fsN.closeSync(basefd);
   }
 };
@@ -140,18 +148,56 @@ const afs = {
   async rename(id: string, oldPath: string, newPath: string) {
     logger.debug(`[rename] ${oldPath} -> ${newPath} in volume ${id}`);
     const baseDirectory = path.resolve(`volumes/${id}`);
+    const realBase = fsN.realpathSync(baseDirectory);
 
-    // Ensure the destination parent directory exists before sanitizePath
-    // tries to realpathSync it — realpathSync fails on non-existent paths.
-    // Validate the resolved path stays inside the volume before mkdir.
-    const newParentRaw = path.resolve(path.join(baseDirectory, path.dirname(newPath)));
-    if (!newParentRaw.startsWith(baseDirectory + path.sep) && newParentRaw !== baseDirectory) {
+    // Sanitize the destination parent directory (or its deepest existing ancestor)
+    // BEFORE calling fs.mkdir so symlinks escaping the volume cannot be followed.
+    const newParent = path.dirname(newPath);
+    const newParentRaw = path.resolve(path.join(baseDirectory, newParent));
+    if (
+      !newParentRaw.startsWith(baseDirectory + path.sep) &&
+      newParentRaw !== baseDirectory
+    ) {
       throw new Error("Invalid path: destination escapes volume boundary");
     }
+
+    let existingAncestor = newParent;
+    while (
+      existingAncestor !== "." &&
+      existingAncestor !== "" &&
+      existingAncestor !== path.sep &&
+      !fsN.existsSync(path.join(baseDirectory, existingAncestor))
+    ) {
+      existingAncestor = path.dirname(existingAncestor);
+    }
+
+    const ancestorSanitized = sanitizePath(baseDirectory, existingAncestor);
+    const realAncestor = fsN.realpathSync(ancestorSanitized.resolvedPath);
+    if (
+      !realAncestor.startsWith(realBase + path.sep) &&
+      realAncestor !== realBase
+    ) {
+      throw new Error("Invalid path: destination escapes volume boundary");
+    }
+
+    const remainingRel = path.relative(existingAncestor, newParent);
+    const safeNewParentDir = path.resolve(realAncestor, remainingRel);
+    if (
+      !safeNewParentDir.startsWith(realBase + path.sep) &&
+      safeNewParentDir !== realBase
+    ) {
+      throw new Error("Invalid path: destination escapes volume boundary");
+    }
+
     try {
-      await fs.mkdir(newParentRaw, { recursive: true });
+      if (!fsN.existsSync(safeNewParentDir)) {
+        await fs.mkdir(safeNewParentDir, { recursive: true });
+      }
     } catch (err) {
-      logger.error(`[rename] Failed to pre-create destination directory: ${newParentRaw}`, err);
+      logger.error(
+        `[rename] Failed to pre-create destination directory: ${safeNewParentDir}`,
+        err
+      );
       throw err;
     }
 
