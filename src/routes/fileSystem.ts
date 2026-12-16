@@ -63,6 +63,11 @@ router.get("/fs/list", async (req: Request, res: Response) => {
     return;
   }
 
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
+    return;
+  }
+
   try {
     const contents = await afs.list(
       id as string,
@@ -89,6 +94,11 @@ router.get("/fs/size", async (req: Request, res: Response) => {
     return;
   }
 
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
+    return;
+  }
+
   try {
     const size = await afs.getDirectorySizeHandler(
       id as string,
@@ -111,6 +121,11 @@ router.get("/fs/info", async (req: Request, res: Response) => {
     res
       .status(400)
       .json({ error: "Container ID is required and must be a string." });
+    return;
+  }
+
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
     return;
   }
 
@@ -157,6 +172,11 @@ router.get("/fs/file/content", async (req: Request, res: Response) => {
     res
       .status(400)
       .json({ error: "Container ID is required and must be a string." });
+    return;
+  }
+
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
     return;
   }
 
@@ -225,6 +245,11 @@ router.get("/fs/download", async (req: Request, res: Response) => {
     return;
   }
 
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
+    return;
+  }
+
   try {
     const filePath = await afs.getFilePath(id, relativePath);
 
@@ -257,6 +282,12 @@ router.delete("/fs/rm", async (req: Request, res: Response) => {
       .json({ error: "Container ID is required and must be a string." });
     return;
   }
+
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
+    return;
+  }
+
   try {
     await afs.rm(id, relativePath);
     res.json({ message: "File/Folder successfully removed." });
@@ -373,6 +404,11 @@ router.post("/fs/rename", async (req: Request, res: Response) => {
     res
       .status(400)
       .json({ error: "Container ID is required and must be a string." });
+    return;
+  }
+
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
     return;
   }
 
