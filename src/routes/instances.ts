@@ -242,45 +242,50 @@ router.post("/container/start", async (req: Request, res: Response) => {
     return;
   }
 
-  let environmentVariables: Record<string, string> =
-    typeof env === "object" && env !== null ? { ...env } : {};
-
-  // Resolve both {{VAR}} (Pterodactyl style) and $ALVKT(VAR) (legacy style)
-  let updatedStartCommand = StartCommand;
-
-  updatedStartCommand = updatedStartCommand.replace(
-    /\{\{(\w+)\}\}/g,
-    (_: string, varName: string) => {
-      if (environmentVariables[varName] !== undefined) {
-        return environmentVariables[varName];
-      }
-      logger.warn(`Variable "${varName}" not found in environment ({{}} style).`);
-      return "";
-    }
-  );
-
-  updatedStartCommand = updatedStartCommand.replace(
-    /\$ALVKT\((\w+)\)/g,
-    (_: string, varName: string) => {
-      if (environmentVariables[varName] !== undefined) {
-        return environmentVariables[varName];
-      }
-      logger.warn(`Variable "${varName}" not found in environment ($ALVKT style).`);
-      return "";
-    }
-  );
-
-  if (updatedStartCommand) {
-    // Older yolks images read $START, newer ones read $STARTUP.
-    // Set both so any version works.
-    environmentVariables["START"]   = updatedStartCommand;
-    environmentVariables["STARTUP"] = updatedStartCommand;
+  if (typeof StartCommand !== "string") {
+    res.status(400).json({ error: "StartCommand must be a string." });
+    return;
   }
 
-  // Log what we're actually sending so failures are diagnosable
-  logger.warn(`Starting ${id}: image=${image} START=${environmentVariables["START"]?.slice(0, 120)}`);
-
   try {
+    let environmentVariables: Record<string, string> =
+      typeof env === "object" && env !== null ? { ...env } : {};
+
+    // Resolve both {{VAR}} (Pterodactyl style) and $ALVKT(VAR) (legacy style)
+    let updatedStartCommand = StartCommand;
+
+    updatedStartCommand = updatedStartCommand.replace(
+      /\{\{(\w+)\}\}/g,
+      (_: string, varName: string) => {
+        if (environmentVariables[varName] !== undefined) {
+          return environmentVariables[varName];
+        }
+        logger.warn(`Variable "${varName}" not found in environment ({{}} style).`);
+        return "";
+      }
+    );
+
+    updatedStartCommand = updatedStartCommand.replace(
+      /\$ALVKT\((\w+)\)/g,
+      (_: string, varName: string) => {
+        if (environmentVariables[varName] !== undefined) {
+          return environmentVariables[varName];
+        }
+        logger.warn(`Variable "${varName}" not found in environment ($ALVKT style).`);
+        return "";
+      }
+    );
+
+    if (updatedStartCommand) {
+      // Older yolks images read $START, newer ones read $STARTUP.
+      // Set both so any version works.
+      environmentVariables["START"]   = updatedStartCommand;
+      environmentVariables["STARTUP"] = updatedStartCommand;
+    }
+
+    // Log what we're actually sending so failures are diagnosable
+    logger.warn(`Starting ${id}: image=${image} START=${environmentVariables["START"]?.slice(0, 120)}`);
+
     await startContainer(id, image, environmentVariables, ports, Memory, Cpu);
     res.status(200).json({ message: `Container ${id} started successfully.` });
   } catch (error) {
