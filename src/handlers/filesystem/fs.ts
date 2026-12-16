@@ -1,7 +1,7 @@
 import path from "path";
 import fs from "fs/promises";
 import fsN from "fs";
-import axios from "axios";
+import axios, { AxiosResponse } from "axios";
 import fileSpecifier from "../../utils/fileSpecifier";
 import archiver from "archiver";
 import { spawn } from "child_process";
@@ -11,6 +11,7 @@ import {
   validateContainerId,
   validatePath,
   validateFileName,
+  validatePublicUrl,
 } from "../../utils/validation";
 
 const openAtAddon =
@@ -492,16 +493,72 @@ const afs = {
       const baseDirectory = path.resolve(`volumes/${id}`);
       const filePath = sanitizePath(baseDirectory, relativePath).resolvedPath;
 
-      const response = await axios({
-        method: "GET",
-        url: url,
-        responseType: "arraybuffer",
-        timeout: 30000,
-      });
+      const MAX_REDIRECTS = 5;
+      let currentUrl = url;
+      let response: AxiosResponse | undefined;
 
-      if (response.status !== 200) {
+      for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
+        const { url: parsedUrl, addresses } = await validatePublicUrl(currentUrl);
+        const expectedHost = parsedUrl.hostname.replace(/^\[|\]$/g, "");
+
+        const pinnedLookup = (
+          hostname: string,
+          options: { all?: boolean; family?: number },
+          cb: (
+            err: Error | null,
+            address: string | Array<{ address: string; family: 4 | 6 }>,
+            family?: 4 | 6
+          ) => void
+        ) => {
+          if (hostname.toLowerCase() !== expectedHost.toLowerCase()) {
+            cb(new Error(`Unexpected hostname during lookup: ${hostname}`), "");
+            return;
+          }
+          if (options?.all) {
+            cb(null, addresses);
+            return;
+          }
+          const filtered =
+            options?.family === 4 || options?.family === 6
+              ? addresses.filter((a) => a.family === options.family)
+              : addresses;
+          const chosen = filtered[0] ?? addresses[0];
+          if (!chosen) {
+            cb(new Error(`No validated address for ${hostname}`), "");
+            return;
+          }
+          cb(null, chosen.address, chosen.family);
+        };
+
+        const res = await axios({
+          method: "GET",
+          url: parsedUrl.toString(),
+          responseType: "arraybuffer",
+          timeout: 30000,
+          maxRedirects: 0,
+          validateStatus: (status) => status >= 200 && status < 400,
+          lookup: pinnedLookup,
+        });
+
+        if (res.status >= 300 && res.status < 400) {
+          const location = res.headers.location;
+          if (!location || typeof location !== "string") {
+            throw new Error(`Redirect response (${res.status}) missing Location header`);
+          }
+          if (redirects === MAX_REDIRECTS) {
+            throw new Error(`Too many redirects while downloading from ${url}`);
+          }
+          currentUrl = new URL(location, parsedUrl).toString();
+          continue;
+        }
+
+        response = res;
+        break;
+      }
+
+      if (!response || response.status !== 200) {
         throw new Error(
-          `Failed to download file from ${url}: ${response.statusText}`
+          `Failed to download file from ${url}: ${response?.statusText ?? "No response"}`
         );
       }
 

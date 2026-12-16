@@ -17,7 +17,7 @@ import path from "path";
 import { v4 as uuidv4 } from "uuid";
 import { create as tar_create, extract as tar_extract } from "tar";
 import logger from "../utils/logger";
-import { validateContainerId } from "../utils/validation";
+import { validateContainerId, validatePublicUrl } from "../utils/validation";
 
 const loadJson = (filePath: string): any[] => {
   try {
@@ -157,6 +157,8 @@ router.post("/container/install", async (req: Request, res: Response) => {
         );
 
         try {
+          await validatePublicUrl(resolvedUrl);
+
           if (alcEntry) {
             const existingLocation = locations.find(
               (loc: any) => loc.Name === fileName && loc.url === resolvedUrl
