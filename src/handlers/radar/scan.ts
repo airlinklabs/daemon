@@ -27,6 +27,141 @@ interface ScanResult {
   }[];
 }
 
+const MAX_CONTENT_PATTERN_LENGTH = 500;
+const REGEX_META_CHARS = /[\\^$.|?*+()[\]{}]/;
+
+function isSafeRegexPattern(source: string): boolean {
+  if (source.length === 0 || source.length > MAX_CONTENT_PATTERN_LENGTH) {
+    return false;
+  }
+
+  const groupStack: { hasQuantifier: boolean; hasAlternation: boolean }[] = [];
+  let inCharClass = false;
+
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+
+    if (ch === '\\') {
+      if (i + 1 >= source.length) {
+        return false;
+      }
+      const next = source[i + 1];
+      if (!inCharClass && next >= '1' && next <= '9') {
+        return false;
+      }
+      i++;
+      continue;
+    }
+
+    if (inCharClass) {
+      if (ch === ']') {
+        inCharClass = false;
+      }
+      continue;
+    }
+
+    if (ch === '[') {
+      inCharClass = true;
+      continue;
+    }
+
+    if (ch === '(') {
+      groupStack.push({ hasQuantifier: false, hasAlternation: false });
+      continue;
+    }
+
+    if (ch === ')') {
+      const frame = groupStack.pop();
+      if (!frame) {
+        return false;
+      }
+
+      let hasAnyQuantifier = false;
+      let isRepeating = false;
+      const next = source[i + 1];
+
+      if (next === '*' || next === '+') {
+        hasAnyQuantifier = true;
+        isRepeating = true;
+        i++;
+        if (source[i + 1] === '?') {
+          i++;
+        }
+      } else if (next === '?') {
+        hasAnyQuantifier = true;
+        i++;
+        if (source[i + 1] === '?') {
+          i++;
+        }
+      } else if (next === '{') {
+        const match = /^\{(\d+)(?:,(\d*))?\}/.exec(source.slice(i + 1));
+        if (match) {
+          hasAnyQuantifier = true;
+          const min = parseInt(match[1], 10);
+          const maxStr = match[2];
+          isRepeating =
+            maxStr === '' || (maxStr !== undefined ? parseInt(maxStr, 10) > 1 : min > 1);
+          i += match[0].length;
+          if (source[i + 1] === '?') {
+            i++;
+          }
+        }
+      }
+
+      if (isRepeating && (frame.hasQuantifier || frame.hasAlternation)) {
+        return false;
+      }
+
+      if (groupStack.length > 0) {
+        const parent = groupStack[groupStack.length - 1];
+        if (hasAnyQuantifier || frame.hasQuantifier) {
+          parent.hasQuantifier = true;
+        }
+        if (frame.hasAlternation) {
+          parent.hasAlternation = true;
+        }
+      }
+      continue;
+    }
+
+    if (ch === '|') {
+      if (groupStack.length > 0) {
+        groupStack[groupStack.length - 1].hasAlternation = true;
+      }
+      continue;
+    }
+
+    if (ch === '*' || ch === '+' || ch === '?' || ch === '{') {
+      if (ch === '{' && !/^\{\d+(?:,\d*)?\}/.test(source.slice(i))) {
+        continue;
+      }
+      if (groupStack.length > 0) {
+        groupStack[groupStack.length - 1].hasQuantifier = true;
+      }
+    }
+  }
+
+  return !inCharClass && groupStack.length === 0;
+}
+
+function createContentMatcher(rawPattern: string): (content: string) => boolean {
+  if (rawPattern.length > MAX_CONTENT_PATTERN_LENGTH) {
+    throw new Error(`Content pattern exceeds maximum length of ${MAX_CONTENT_PATTERN_LENGTH}`);
+  }
+
+  if (!REGEX_META_CHARS.test(rawPattern)) {
+    const needle = rawPattern.toLowerCase();
+    return (content: string) => content.toLowerCase().includes(needle);
+  }
+
+  if (!isSafeRegexPattern(rawPattern)) {
+    throw new Error(`Unsafe content regex pattern rejected: ${rawPattern}`);
+  }
+
+  const contentRegex = new RegExp(rawPattern, 'i');
+  return (content: string) => contentRegex.test(content);
+}
+
 export const scanVolume = async (id: string, script: RadarScript): Promise<ScanResult[]> => {
   try {
     logger.info(`Starting radar scan on volume ${id} using script: ${script.name}`);
@@ -53,6 +188,7 @@ export const scanVolume = async (id: string, script: RadarScript): Promise<ScanR
       };
 
       try {
+        const contentMatcher = pattern.content ? createContentMatcher(pattern.content) : null;
         let files: string[] = [];
         if (pattern.type === 'filename') {
           files = await glob(`**/*${pattern.pattern}*`, {
@@ -95,12 +231,11 @@ export const scanVolume = async (id: string, script: RadarScript): Promise<ScanR
             continue;
           }
 
-          if (pattern.content) {
+          if (contentMatcher) {
             try {
               if (stats.size < 10 * 1024 * 1024) {
                 const content = await fs.readFile(filePath, 'utf-8');
-                const contentRegex = new RegExp(pattern.content, 'i');
-                if (!contentRegex.test(content)) {
+                if (!contentMatcher(content)) {
                   continue;
                 }
               } else {
