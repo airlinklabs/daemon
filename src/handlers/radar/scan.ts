@@ -44,6 +44,8 @@ export const scanVolume = async (id: string, script: RadarScript): Promise<ScanR
       throw new Error(`Volume directory for ${id} does not exist`);
     }
 
+    const realBaseDir = await fs.realpath(baseDirectory);
+
     for (const pattern of script.patterns) {
       const scanResult: ScanResult = {
         pattern,
@@ -71,6 +73,14 @@ export const scanVolume = async (id: string, script: RadarScript): Promise<ScanR
 
         for (const file of files) {
           const filePath = path.join(baseDirectory, file);
+          const lstat = await fs.lstat(filePath);
+          if (lstat.isSymbolicLink()) {
+            continue;
+          }
+          const realFilePath = await fs.realpath(filePath);
+          if (!realFilePath.startsWith(realBaseDir + path.sep)) {
+            continue;
+          }
           const stats = await fs.stat(filePath);
 
           if (stats.isDirectory() && (pattern.type === 'extension' || pattern.content)) {
