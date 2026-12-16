@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { fetchMinecraftPlayers, extractPlayerInfo } from '../handlers/minecraft/playerFetcher';
 import logger from '../utils/logger';
+import { validatePublicHost, ValidatedAddress } from '../utils/validation';
 
 const router = Router();
 
@@ -39,19 +40,41 @@ const EMPTY_RESPONSE = {
 router.get('/minecraft/players', async (req: Request, res: Response) => {
   const { id, host, port } = req.query;
 
-  if (!id || !host || !port) {
+  if (
+    typeof id !== 'string' || !id.trim() ||
+    typeof host !== 'string' || !host.trim() ||
+    typeof port !== 'string' || !port.trim()
+  ) {
     res.status(400).json({ error: 'Container ID, host, and port are required.', ...EMPTY_RESPONSE });
     return;
   }
 
-  const portNum = parseInt(port as string, 10);
-  if (isNaN(portNum)) {
-    res.status(400).json({ error: 'Port must be a valid number.', ...EMPTY_RESPONSE });
+  const trimmedPort = port.trim();
+  if (!/^\d+$/.test(trimmedPort)) {
+    res.status(400).json({ error: 'Port must be an integer between 1 and 65535.', ...EMPTY_RESPONSE });
+    return;
+  }
+
+  const portNum = Number(trimmedPort);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    res.status(400).json({ error: 'Port must be an integer between 1 and 65535.', ...EMPTY_RESPONSE });
+    return;
+  }
+
+  let resolvedAddresses: ValidatedAddress[];
+  try {
+    resolvedAddresses = await validatePublicHost(host);
+  } catch (error: any) {
+    if (isTransientError(error)) {
+      res.status(200).json(EMPTY_RESPONSE);
+      return;
+    }
+    res.status(400).json({ error: error?.message || 'Host is not allowed.', ...EMPTY_RESPONSE });
     return;
   }
 
   try {
-    const pingResponse = await fetchMinecraftPlayers(host as string, portNum, 5000);
+    const pingResponse = await fetchMinecraftPlayers(resolvedAddresses[0].address, portNum, 5000);
     const players = extractPlayerInfo(pingResponse);
 
     let description = '';
@@ -75,7 +98,7 @@ router.get('/minecraft/players', async (req: Request, res: Response) => {
       return;
     }
     logger.error(`Error fetching players for container ${id}:`, error);
-    res.status(500).json({ error: `Failed to fetch players: ${error.message || 'Unknown error'}`, ...EMPTY_RESPONSE });
+    res.status(500).json({ error: 'Failed to fetch players.', ...EMPTY_RESPONSE });
   }
 });
 

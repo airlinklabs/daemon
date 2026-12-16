@@ -17,6 +17,7 @@ import path from "path";
 import { v4 as uuidv4 } from "uuid";
 import { create as tar_create, extract as tar_extract } from "tar";
 import logger from "../utils/logger";
+import { validateContainerId, validatePublicUrl } from "../utils/validation";
 
 const loadJson = (filePath: string): any[] => {
   try {
@@ -54,6 +55,11 @@ router.post("/container/installer", async (req: Request, res: Response) => {
     return;
   }
 
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
+    return;
+  }
+
   if (!script || !container) {
     res.status(400).json({ error: "Script and Container are required." });
     return;
@@ -83,6 +89,11 @@ router.post("/container/install", async (req: Request, res: Response) => {
 
   if (!id) {
     res.status(400).json({ error: "Container ID is required." });
+    return;
+  }
+
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
     return;
   }
 
@@ -146,6 +157,8 @@ router.post("/container/install", async (req: Request, res: Response) => {
         );
 
         try {
+          await validatePublicUrl(resolvedUrl);
+
           if (alcEntry) {
             const existingLocation = locations.find(
               (loc: any) => loc.Name === fileName && loc.url === resolvedUrl
@@ -199,6 +212,11 @@ router.get("/container/status/:id", (req: Request, res: Response) => {
     return;
   }
 
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
+    return;
+  }
+
 const state = getServerState(id);
   
   if (!state) {
@@ -219,45 +237,55 @@ router.post("/container/start", async (req: Request, res: Response) => {
     return;
   }
 
-  let environmentVariables: Record<string, string> =
-    typeof env === "object" && env !== null ? { ...env } : {};
-
-  // Resolve both {{VAR}} (Pterodactyl style) and $ALVKT(VAR) (legacy style)
-  let updatedStartCommand = StartCommand;
-
-  updatedStartCommand = updatedStartCommand.replace(
-    /\{\{(\w+)\}\}/g,
-    (_: string, varName: string) => {
-      if (environmentVariables[varName] !== undefined) {
-        return environmentVariables[varName];
-      }
-      logger.warn(`Variable "${varName}" not found in environment ({{}} style).`);
-      return "";
-    }
-  );
-
-  updatedStartCommand = updatedStartCommand.replace(
-    /\$ALVKT\((\w+)\)/g,
-    (_: string, varName: string) => {
-      if (environmentVariables[varName] !== undefined) {
-        return environmentVariables[varName];
-      }
-      logger.warn(`Variable "${varName}" not found in environment ($ALVKT style).`);
-      return "";
-    }
-  );
-
-  if (updatedStartCommand) {
-    // Older yolks images read $START, newer ones read $STARTUP.
-    // Set both so any version works.
-    environmentVariables["START"]   = updatedStartCommand;
-    environmentVariables["STARTUP"] = updatedStartCommand;
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
+    return;
   }
 
-  // Log what we're actually sending so failures are diagnosable
-  logger.warn(`Starting ${id}: image=${image} START=${environmentVariables["START"]?.slice(0, 120)}`);
+  if (typeof StartCommand !== "string") {
+    res.status(400).json({ error: "StartCommand must be a string." });
+    return;
+  }
 
   try {
+    let environmentVariables: Record<string, string> =
+      typeof env === "object" && env !== null ? { ...env } : {};
+
+    // Resolve both {{VAR}} (Pterodactyl style) and $ALVKT(VAR) (legacy style)
+    let updatedStartCommand = StartCommand;
+
+    updatedStartCommand = updatedStartCommand.replace(
+      /\{\{(\w+)\}\}/g,
+      (_: string, varName: string) => {
+        if (environmentVariables[varName] !== undefined) {
+          return environmentVariables[varName];
+        }
+        logger.warn(`Variable "${varName}" not found in environment ({{}} style).`);
+        return "";
+      }
+    );
+
+    updatedStartCommand = updatedStartCommand.replace(
+      /\$ALVKT\((\w+)\)/g,
+      (_: string, varName: string) => {
+        if (environmentVariables[varName] !== undefined) {
+          return environmentVariables[varName];
+        }
+        logger.warn(`Variable "${varName}" not found in environment ($ALVKT style).`);
+        return "";
+      }
+    );
+
+    if (updatedStartCommand) {
+      // Older yolks images read $START, newer ones read $STARTUP.
+      // Set both so any version works.
+      environmentVariables["START"]   = updatedStartCommand;
+      environmentVariables["STARTUP"] = updatedStartCommand;
+    }
+
+    // Log what we're actually sending so failures are diagnosable
+    logger.warn(`Starting ${id}: image=${image} START=${environmentVariables["START"]?.slice(0, 120)}`);
+
     await startContainer(id, image, environmentVariables, ports, Memory, Cpu);
     res.status(200).json({ message: `Container ${id} started successfully.` });
   } catch (error) {
@@ -271,6 +299,11 @@ router.post("/container/stop", async (req: Request, res: Response) => {
 
   if (!id) {
     res.status(400).json({ error: "Container ID is required." });
+    return;
+  }
+
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
     return;
   }
 
@@ -291,6 +324,11 @@ router.delete("/container/kill", async (req: Request, res: Response) => {
     return;
   }
 
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
+    return;
+  }
+
   try {
     await killContainer(id);
     res.status(200).json({ message: `Container ${id} killed successfully.` });
@@ -306,6 +344,11 @@ router.post("/container/command", async (req: Request, res: Response) => {
 
   if (!id || !command) {
     res.status(400).json({ error: "Container ID and Command are required." });
+    return;
+  }
+
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
     return;
   }
 
@@ -329,6 +372,11 @@ router.delete("/container", async (req: Request, res: Response) => {
     res.status(400).json({ error: "Container ID is required." });
     return;
   }
+
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
+    return;
+  }
   try {
     await deleteContainerAndVolume(id);
     res.status(200).json({ message: `Container ${id} deleted successfully.` });
@@ -343,6 +391,11 @@ router.get("/container/status", async (req: Request, res: Response) => {
 
   if (!id) {
     res.status(400).json({ error: "Container ID is required." });
+    return;
+  }
+
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
     return;
   }
 
@@ -386,6 +439,11 @@ router.get("/container/stats", async (req: Request, res: Response) => {
     return;
   }
 
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
+    return;
+  }
+
   try {
     const stats = await getContainerStats(id);
 
@@ -401,11 +459,70 @@ router.get("/container/stats", async (req: Request, res: Response) => {
   }
 });
 
+const DISALLOWED_TAR_TYPES = new Set([
+  "SymbolicLink",
+  "Link",
+  "BlockDevice",
+  "CharacterDevice",
+  "FIFO",
+]);
+
+const isAllowedTarEntry = (entry: fs.Stats | { type?: string }): boolean => {
+  if ("type" in entry && typeof entry.type === "string") {
+    return !DISALLOWED_TAR_TYPES.has(entry.type);
+  }
+  if ("isSymbolicLink" in entry && typeof entry.isSymbolicLink === "function") {
+    return !(
+      entry.isSymbolicLink() ||
+      entry.isBlockDevice() ||
+      entry.isCharacterDevice() ||
+      entry.isFIFO()
+    );
+  }
+  return true;
+};
+
+type BackupPathValidationResult =
+  | { ok: true; path: string }
+  | { ok: false; status: number; error: string };
+
+const resolveValidatedBackupPath = (
+  backupPath: string,
+  containerId?: string
+): BackupPathValidationResult => {
+  const allowedDir = containerId
+    ? path.resolve("backups", containerId)
+    : path.resolve("backups");
+  const resolvedBackupPath = path.resolve(backupPath);
+
+  if (!resolvedBackupPath.startsWith(allowedDir + path.sep)) {
+    return { ok: false, status: 400, error: "Invalid backup path." };
+  }
+
+  if (!fs.existsSync(allowedDir) || !fs.existsSync(resolvedBackupPath)) {
+    return { ok: false, status: 404, error: "Backup file not found." };
+  }
+
+  const realAllowedDir = fs.realpathSync(allowedDir);
+  const realBackupPath = fs.realpathSync(resolvedBackupPath);
+
+  if (!realBackupPath.startsWith(realAllowedDir + path.sep)) {
+    return { ok: false, status: 400, error: "Invalid backup path." };
+  }
+
+  return { ok: true, path: realBackupPath };
+};
+
 router.post("/container/backup", async (req: Request, res: Response) => {
   const { id, name } = req.body;
 
   if (!id) {
     res.status(400).json({ error: "Container ID is required." });
+    return;
+  }
+
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
     return;
   }
 
@@ -438,7 +555,10 @@ router.post("/container/backup", async (req: Request, res: Response) => {
         gzip: true,
         file: backupPath,
         cwd: volumePath,
-        filter: (filePath) => {
+        filter: (filePath, entry) => {
+          if (!isAllowedTarEntry(entry)) {
+            return false;
+          }
           let normalizedPath = filePath.split(path.sep).join("/");
           if (normalizedPath.startsWith("./")) {
             normalizedPath = normalizedPath.slice(2);
@@ -489,25 +609,23 @@ router.post("/container/restore", async (req: Request, res: Response) => {
     return;
   }
 
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
+    return;
+  }
+
   if (!backupPath || typeof backupPath !== 'string') {
     res.status(400).json({ error: "Backup path is required." });
     return;
   }
 
-  // Constrain backup path to the backups directory for this container
-  const allowedBackupsDir = path.resolve("backups", id);
-  const fullBackupPath = path.resolve(backupPath);
-
-  if (!fullBackupPath.startsWith(allowedBackupsDir + path.sep)) {
-    res.status(400).json({ error: "Invalid backup path." });
-    return;
-  }
-
   try {
-    if (!fs.existsSync(fullBackupPath)) {
-      res.status(404).json({ error: "Backup file not found." });
+    const validatedBackup = resolveValidatedBackupPath(backupPath, id);
+    if (!validatedBackup.ok) {
+      res.status(validatedBackup.status).json({ error: validatedBackup.error });
       return;
     }
+    const fullBackupPath = validatedBackup.path;
 
     const volumePath = path.resolve(`volumes/${id}`);
 
@@ -532,6 +650,7 @@ router.post("/container/restore", async (req: Request, res: Response) => {
     await tar_extract({
       file: fullBackupPath,
       cwd: volumePath,
+      filter: (_entryPath, entry) => isAllowedTarEntry(entry),
     });
 
     logger.debug(`Backup restored successfully to container ${id}`);
@@ -558,19 +677,13 @@ router.delete("/container/backup", async (req: Request, res: Response) => {
     return;
   }
 
-  const allowedBackupsRoot = path.resolve("backups");
-  const fullBackupPath = path.resolve(backupPath);
-
-  if (!fullBackupPath.startsWith(allowedBackupsRoot + path.sep)) {
-    res.status(400).json({ error: "Invalid backup path." });
-    return;
-  }
-
   try {
-    if (!fs.existsSync(fullBackupPath)) {
-      res.status(404).json({ error: "Backup file not found." });
+    const validatedBackup = resolveValidatedBackupPath(backupPath);
+    if (!validatedBackup.ok) {
+      res.status(validatedBackup.status).json({ error: validatedBackup.error });
       return;
     }
+    const fullBackupPath = validatedBackup.path;
 
     fs.unlinkSync(fullBackupPath);
     logger.debug(`Backup file deleted: ${fullBackupPath}`);
@@ -599,19 +712,13 @@ router.get(
       return;
     }
 
-    const allowedBackupsRoot = path.resolve("backups");
-    const fullBackupPath = path.resolve(backupPath);
-
-    if (!fullBackupPath.startsWith(allowedBackupsRoot + path.sep)) {
-      res.status(400).json({ error: "Invalid backup path." });
-      return;
-    }
-
     try {
-      if (!fs.existsSync(fullBackupPath)) {
-        res.status(404).json({ error: "Backup file not found." });
+      const validatedBackup = resolveValidatedBackupPath(backupPath);
+      if (!validatedBackup.ok) {
+        res.status(validatedBackup.status).json({ error: validatedBackup.error });
         return;
       }
+      const fullBackupPath = validatedBackup.path;
 
       const fileName = path.basename(fullBackupPath);
       res.setHeader(

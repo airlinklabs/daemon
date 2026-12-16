@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import afs from "../filesystem/fs";
 import logger from "../../utils/logger";
+import { validateContainerId } from "../../utils/validation";
 
 export const docker = new Docker({
   socketPath: process.platform === "win32" ? "//./pipe/docker_engine" : "/var/run/docker.sock",
@@ -38,8 +39,16 @@ export const parsePortBindings = (ports: string): Record<string, Array<{ HostPor
 };
 
 export const initContainer = (id: string): string => {
+  if (!validateContainerId(id)) {
+    throw new Error("Invalid container ID.");
+  }
+
   const volumesDir = path.resolve("volumes");
-  const volumePath = path.join(volumesDir, id);
+  const volumePath = path.resolve(volumesDir, id);
+
+  if (!volumePath.startsWith(volumesDir + path.sep)) {
+    throw new Error("Invalid container volume path.");
+  }
 
   if (!fs.existsSync(volumesDir)) {
     fs.mkdirSync(volumesDir, { recursive: true });

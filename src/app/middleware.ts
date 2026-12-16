@@ -10,21 +10,27 @@ export const basicAuthMiddleware = basicAuth({
     challenge: true,
 });
 
+export function normaliseIp(ip: string): string {
+    return ip.replace(/^::ffff:/, "");
+}
+
+export function isIpAllowed(clientIp: string): boolean {
+    const raw = process.env.ALLOWED_IPS;
+    if (!raw) return true;
+
+    const allowed = raw.split(",").map(s => s.trim()).filter(Boolean);
+    if (allowed.length === 0) return true;
+
+    return allowed.includes(normaliseIp(clientIp));
+}
+
 // Optional IP allowlist — set ALLOWED_IPS=1.2.3.4,5.6.7.8 in the daemon env
 // to restrict which IPs can reach the daemon. Leave unset to allow all.
 export const ipAllowlistMiddleware = (req: Request, res: Response, next: NextFunction) => {
-    const raw = process.env.ALLOWED_IPS;
-    if (!raw) return next();
-
-    const allowed = raw.split(",").map(s => s.trim()).filter(Boolean);
-    if (allowed.length === 0) return next();
-
     const clientIp = req.ip || req.socket.remoteAddress || "";
-    const normalised = clientIp.replace(/^::ffff:/, "");
+    if (isIpAllowed(clientIp)) return next();
 
-    if (allowed.includes(normalised)) return next();
-
-    logger.warn(`Blocked connection from ${normalised} — not in ALLOWED_IPS`);
+    logger.warn(`Blocked connection from ${normaliseIp(clientIp)} — not in ALLOWED_IPS`);
     res.status(403).json({ error: "Access denied" });
 };
 

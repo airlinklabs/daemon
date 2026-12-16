@@ -234,7 +234,6 @@ export const createInstaller = async (
     HostConfig: {
       Binds: [`${volumePath}:/mnt/server`],
       AutoRemove: false,
-      NetworkMode: "host",
     },
   });
 
