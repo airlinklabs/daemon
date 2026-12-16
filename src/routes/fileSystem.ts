@@ -283,6 +283,29 @@ router.post("/fs/zip", async (req: Request, res: Response) => {
     return;
   }
 
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
+    return;
+  }
+
+  if (
+    relativePath.length === 0 ||
+    relativePath.some((p: unknown) => typeof p !== "string" || !validatePath(p))
+  ) {
+    res.status(400).json({ error: "Invalid file path." });
+    return;
+  }
+
+  if (
+    !zipname ||
+    !validateFileName(zipname) ||
+    zipname.includes("/") ||
+    zipname.includes("\\")
+  ) {
+    res.status(400).json({ error: "Invalid zip file name." });
+    return;
+  }
+
   try {
     const zipPath = await afs.zip(id, relativePath, zipname);
     res.status(200).json({ zipPath });
@@ -304,6 +327,26 @@ router.post("/fs/unzip", async (req: Request, res: Response) => {
     res
       .status(400)
       .json({ error: "Container ID is required and must be a string." });
+    return;
+  }
+
+  if (!validateContainerId(id)) {
+    res.status(400).json({ error: "Invalid container ID format." });
+    return;
+  }
+
+  if (!validatePath(relativePath)) {
+    res.status(400).json({ error: "Invalid file path." });
+    return;
+  }
+
+  if (
+    !zipname ||
+    !validateFileName(zipname) ||
+    zipname.includes("/") ||
+    zipname.includes("\\")
+  ) {
+    res.status(400).json({ error: "Invalid archive file name." });
     return;
   }
 

@@ -5,7 +5,13 @@ import axios from "axios";
 import fileSpecifier from "../../utils/fileSpecifier";
 import archiver from "archiver";
 import { spawn } from "child_process";
+import { t as tar_list } from "tar";
 import logger from "../../utils/logger";
+import {
+  validateContainerId,
+  validatePath,
+  validateFileName,
+} from "../../utils/validation";
 
 const openAtAddon =
   require("../../../libs/build/Release/secure_open.node").openat;
@@ -536,22 +542,70 @@ const afs = {
     zipname: string
   ): Promise<string> {
     try {
+      if (!validateContainerId(id)) {
+        throw new Error("Invalid container ID format.");
+      }
+
+      if (
+        !zipname ||
+        !validateFileName(zipname) ||
+        zipname.includes("/") ||
+        zipname.includes("\\")
+      ) {
+        throw new Error("Invalid zip file name.");
+      }
+
       const baseDirectory = path.resolve(`volumes/${id}`);
+      const realBase = fsN.realpathSync(baseDirectory);
 
-      const files = (Array.isArray(filePaths) ? filePaths : [filePaths])
+      const rawFiles = (Array.isArray(filePaths) ? filePaths : [filePaths])
         .flatMap((file) =>
-          typeof file === "string" ? file.split(",").map((f) => f.trim()) : file
+          typeof file === "string"
+            ? file.split(",").map((f) => f.trim())
+            : []
         )
-        .map((file) => ({
-          cleanPath: file.replace(/[\[\]"']/g, "").trim(),
-          fullPath: path.join(
-            baseDirectory,
-            file.replace(/[\[\]"']/g, "").trim()
-          ),
-        }));
+        .map((file) => file.replace(/[\[\]"']/g, "").trim())
+        .filter(Boolean);
 
-      const firstFileDir = path.dirname(files[0].fullPath);
-      const zipPath = path.join(firstFileDir, `${zipname}.zip`);
+      if (rawFiles.length === 0) {
+        throw new Error("No files specified for zipping.");
+      }
+
+      const files = rawFiles.map((cleanPath) => {
+        if (!validatePath(cleanPath)) {
+          throw new Error(`Invalid file path: ${cleanPath}`);
+        }
+        const sanitized = sanitizePath(baseDirectory, cleanPath);
+        if (sanitized.fd !== -1) {
+          fsN.closeSync(sanitized.fd);
+        }
+        return {
+          cleanPath,
+          fullPath: sanitized.resolvedPath,
+        };
+      });
+
+      let firstFileDir = path.dirname(files[0].fullPath);
+      if (
+        firstFileDir !== realBase &&
+        !firstFileDir.startsWith(realBase + path.sep)
+      ) {
+        firstFileDir = realBase;
+      }
+
+      const rawZipRelative = path.relative(
+        realBase,
+        path.join(firstFileDir, `${zipname}.zip`)
+      );
+      if (!validatePath(rawZipRelative)) {
+        throw new Error("Invalid zip output path.");
+      }
+
+      const zipSanitized = sanitizePath(baseDirectory, rawZipRelative);
+      if (zipSanitized.fd !== -1) {
+        fsN.closeSync(zipSanitized.fd);
+      }
+      const zipPath = zipSanitized.resolvedPath;
 
       await fs.mkdir(path.dirname(zipPath), { recursive: true });
 
@@ -582,7 +636,12 @@ const afs = {
                 continue;
               }
 
-              const stats = await fs.stat(fullPath);
+              const stats = await fs.lstat(fullPath);
+              if (stats.isSymbolicLink()) {
+                logger.warn(`Skipping symbolic link: ${cleanPath}`);
+                continue;
+              }
+
               if (stats.isDirectory()) {
                 archive.directory(fullPath, cleanPath);
               } else {
@@ -613,8 +672,38 @@ const afs = {
     zipname: string
   ): Promise<void> {
     try {
+      if (!validateContainerId(id)) {
+        throw new Error("Invalid container ID format.");
+      }
+
+      if (!validatePath(relativePath)) {
+        throw new Error("Invalid file path.");
+      }
+
+      if (
+        !zipname ||
+        !validateFileName(zipname) ||
+        zipname.includes("/") ||
+        zipname.includes("\\")
+      ) {
+        throw new Error("Invalid archive file name.");
+      }
+
       const baseDirectory = path.resolve(`volumes/${id}`);
-      const archivePath = path.join(baseDirectory, relativePath, zipname);
+      const relativeArchivePath = path.posix.join(
+        relativePath.replace(/^\/+/, ""),
+        zipname
+      );
+
+      if (!validatePath(relativeArchivePath)) {
+        throw new Error("Invalid archive path.");
+      }
+
+      const archiveSanitized = sanitizePath(baseDirectory, relativeArchivePath);
+      if (archiveSanitized.fd !== -1) {
+        fsN.closeSync(archiveSanitized.fd);
+      }
+      const archivePath = archiveSanitized.resolvedPath;
       const extractPath = path.dirname(archivePath);
 
       logger.debug(`Unzip paths: ${JSON.stringify({
@@ -630,6 +719,11 @@ const afs = {
 
       if (!exists) {
         throw new Error(`File not found: ${archivePath}`);
+      }
+
+      const archiveStats = await fs.lstat(archivePath);
+      if (archiveStats.isSymbolicLink()) {
+        throw new Error("Invalid archive path: symbolic links are not allowed.");
       }
 
       const archiveType = await detectArchiveType(archivePath);
@@ -667,11 +761,247 @@ async function detectArchiveType(filePath: string): Promise<string | null> {
   }
 }
 
+function validateArchiveEntryPath(entryPath: string, extractPath: string): void {
+  if (!entryPath || entryPath.includes("\0")) {
+    throw new Error(`Invalid archive entry path: ${entryPath}`);
+  }
+
+  if (
+    path.isAbsolute(entryPath) ||
+    entryPath.startsWith("/") ||
+    entryPath.startsWith("\\") ||
+    /^[a-zA-Z]:/.test(entryPath)
+  ) {
+    throw new Error(`Archive contains absolute path entry: ${entryPath}`);
+  }
+
+  const segments = entryPath.split(/[/\\]+/);
+  if (segments.includes("..")) {
+    throw new Error(`Archive contains path traversal entry: ${entryPath}`);
+  }
+
+  const realExtract = fsN.realpathSync(extractPath);
+  const resolved = path.resolve(realExtract, entryPath);
+  if (resolved !== realExtract && !resolved.startsWith(realExtract + path.sep)) {
+    throw new Error(`Archive entry escapes target directory: ${entryPath}`);
+  }
+}
+
+async function validateZipEntries(
+  archivePath: string,
+  extractPath: string
+): Promise<void> {
+  const handle = await fs.open(archivePath, "r");
+  try {
+    const { size } = await handle.stat();
+    const tailLen = Math.min(size, 65557);
+    const tailBuf = Buffer.alloc(tailLen);
+    await handle.read(tailBuf, 0, tailLen, size - tailLen);
+
+    let eocdOffset = -1;
+    for (let i = tailLen - 22; i >= 0; i--) {
+      if (tailBuf.readUInt32LE(i) === 0x06054b50) {
+        eocdOffset = i;
+        break;
+      }
+    }
+    if (eocdOffset === -1) {
+      throw new Error("Invalid ZIP archive: End of Central Directory not found.");
+    }
+
+    const totalEntries = tailBuf.readUInt16LE(eocdOffset + 10);
+    const cdSize = tailBuf.readUInt32LE(eocdOffset + 12);
+    const cdOffset = tailBuf.readUInt32LE(eocdOffset + 16);
+
+    if (
+      totalEntries === 0xffff ||
+      cdSize === 0xffffffff ||
+      cdOffset === 0xffffffff
+    ) {
+      throw new Error("Unsupported ZIP64 archive.");
+    }
+
+    if (cdOffset + cdSize > size) {
+      throw new Error("Invalid ZIP archive: Central Directory out of bounds.");
+    }
+
+    const cdBuf = Buffer.alloc(cdSize);
+    await handle.read(cdBuf, 0, cdSize, cdOffset);
+
+    let pos = 0;
+    for (let i = 0; i < totalEntries; i++) {
+      if (pos + 46 > cdBuf.length || cdBuf.readUInt32LE(pos) !== 0x02014b50) {
+        throw new Error("Invalid ZIP archive: corrupt Central Directory header.");
+      }
+
+      const versionMadeBy = cdBuf.readUInt16LE(pos + 4);
+      const fileNameLen = cdBuf.readUInt16LE(pos + 28);
+      const extraLen = cdBuf.readUInt16LE(pos + 30);
+      const commentLen = cdBuf.readUInt16LE(pos + 32);
+      const externalAttr = cdBuf.readUInt32LE(pos + 38);
+
+      const nameEnd = pos + 46 + fileNameLen;
+      if (nameEnd > cdBuf.length) {
+        throw new Error("Invalid ZIP archive: entry name out of bounds.");
+      }
+
+      const entryName = cdBuf.subarray(pos + 46, nameEnd).toString("utf8");
+      const hostOS = versionMadeBy >> 8;
+      const unixMode = (externalAttr >>> 16) & 0o170000;
+      if ((hostOS === 3 || hostOS === 19) && unixMode === 0o120000) {
+        throw new Error(`Archive contains symbolic link entry: ${entryName}`);
+      }
+
+      validateArchiveEntryPath(entryName, extractPath);
+      pos += 46 + fileNameLen + extraLen + commentLen;
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+async function validateTarEntries(
+  archivePath: string,
+  extractPath: string
+): Promise<void> {
+  let validationError: Error | null = null;
+  await tar_list({
+    file: archivePath,
+    onentry(entry) {
+      if (validationError) {
+        return;
+      }
+      try {
+        if (entry.type === "SymbolicLink" || entry.type === "Link") {
+          throw new Error(
+            `Archive contains disallowed link entry: ${entry.path}`
+          );
+        }
+        validateArchiveEntryPath(entry.path, extractPath);
+      } catch (err) {
+        validationError =
+          err instanceof Error ? err : new Error(String(err));
+      }
+    },
+  });
+  if (validationError) {
+    throw validationError;
+  }
+}
+
+function runListCommand(command: string, args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(command, args);
+    let stdout = "";
+    let stderr = "";
+    proc.stdout.on("data", (d) => {
+      stdout += d.toString();
+    });
+    proc.stderr.on("data", (d) => {
+      stderr += d.toString();
+    });
+    proc.on("error", (err) => reject(err));
+    proc.on("close", (code) => {
+      if (code === 0) {
+        resolve(stdout);
+      } else {
+        reject(new Error(`Archive inspection failed (${code}): ${stderr}`));
+      }
+    });
+  });
+}
+
+async function validate7zEntries(
+  archivePath: string,
+  extractPath: string
+): Promise<void> {
+  const cmd =
+    process.platform === "win32"
+      ? fsN.existsSync("C:\\Program Files\\7-Zip\\7z.exe")
+        ? "C:\\Program Files\\7-Zip\\7z.exe"
+        : "C:\\Program Files (x86)\\7-Zip\\7z.exe"
+      : "7z";
+
+  const output = await runListCommand(cmd, ["l", "-slt", archivePath]);
+  const sepIndex = output.indexOf("----------");
+  if (sepIndex === -1) {
+    return;
+  }
+  const entriesSection = output.slice(sepIndex + "----------".length);
+  const blocks = entriesSection.split(/\r?\n\r?\n/);
+  for (const block of blocks) {
+    let entryPath: string | null = null;
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith("Path = ")) {
+        entryPath = line.slice("Path = ".length);
+      } else if (line.startsWith("Mode = ") && line.slice("Mode = ".length).startsWith("l")) {
+        throw new Error(`Archive contains symbolic link entry: ${entryPath ?? "unknown"}`);
+      } else if (line.startsWith("Symbolic Link = ") && line.slice("Symbolic Link = ".length).trim() !== "") {
+        throw new Error(`Archive contains symbolic link entry: ${entryPath ?? "unknown"}`);
+      }
+    }
+    if (entryPath !== null) {
+      validateArchiveEntryPath(entryPath, extractPath);
+    }
+  }
+}
+
+async function validateRarEntries(
+  archivePath: string,
+  extractPath: string
+): Promise<void> {
+  if (process.platform === "win32") {
+    return;
+  }
+  const output = await runListCommand("unrar", ["lt", archivePath]);
+  let entryName: string | null = null;
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith("Name: ")) {
+      entryName = line.slice("Name: ".length);
+      validateArchiveEntryPath(entryName, extractPath);
+    } else if (
+      line.startsWith("Type: ") &&
+      /link/i.test(line.slice("Type: ".length))
+    ) {
+      throw new Error(
+        `Archive contains disallowed link entry: ${entryName ?? "unknown"}`
+      );
+    }
+  }
+}
+
+async function validateArchiveEntries(
+  archivePath: string,
+  extractPath: string,
+  type: string
+): Promise<void> {
+  switch (type) {
+    case "zip":
+      await validateZipEntries(archivePath, extractPath);
+      break;
+    case "tar":
+    case "gzip":
+      await validateTarEntries(archivePath, extractPath);
+      break;
+    case "7z":
+      await validate7zEntries(archivePath, extractPath);
+      break;
+    case "rar":
+      await validateRarEntries(archivePath, extractPath);
+      break;
+    default:
+      throw new Error("The archive type is not supported.");
+  }
+}
+
 async function extractArchive(
   archivePath: string,
   extractPath: string,
   type: string
 ): Promise<void> {
+  await validateArchiveEntries(archivePath, extractPath, type);
+
   return new Promise((resolve, reject) => {
     let command: string;
     let args: string[] = [];
