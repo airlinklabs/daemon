@@ -343,7 +343,7 @@ impl DockerApi {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        let exec_line = if !original_entrypoint.is_empty() {
+        let fallback = if !original_entrypoint.is_empty() {
             let mut line = format!("exec {}", quote(&original_entrypoint));
             if !original_cmd.is_empty() {
                 line.push(' ');
@@ -355,6 +355,7 @@ impl DockerApi {
         } else {
             "exec /bin/sh".to_string()
         };
+        let exec_line = format!("if [ -n \"$START\" ]; then exec sh -c \"$START\"; else {fallback}; fi");
 
         let airlinkd_dir = volume.join(".airlinkd");
         let _ = std::fs::create_dir_all(&airlinkd_dir);
@@ -901,6 +902,297 @@ impl DockerApi {
             .await?;
         Ok(())
     }
+
+    // ── Website hosting ────────────────────────────────────────────────────
+
+    /// Folder that holds the files of one website (created when missing).
+    pub fn website_dir(&self, id: &str) -> PathBuf {
+        let dir = self.cfg.storage_dir().join("websites").join(id);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// Create (or recreate) and start the container that serves one website.
+    pub async fn deploy_website(&self, request: WebsiteDeploy<'_>) -> ApiResult<()> {
+        let WebsiteDeploy {
+            id,
+            kind,
+            image,
+            container_port,
+            host_port,
+            mut env,
+            command,
+        } = request;
+        let name = website_container_name(id);
+
+        // Replace the previous container; the website folder stays.
+        let _ = self
+            .client
+            .remove_container(
+                name.as_str(),
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+
+        let dir = self.website_dir(id);
+        // Where the site files go inside the container, by website type.
+        let mount = match kind {
+            "static" => "/usr/share/nginx/html",
+            "php" => "/var/www/html",
+            _ => "/app",
+        };
+
+        self.ensure_image(image, &name, &EventBus::new()).await?;
+
+        let port_key = format!("{container_port}/tcp");
+        let mut bindings = HashMap::new();
+        bindings.insert(
+            port_key.clone(),
+            Some(vec![PortBinding {
+                host_ip: None,
+                host_port: Some(host_port.to_string()),
+            }]),
+        );
+        let mut exposed = HashMap::new();
+        exposed.insert(port_key, HashMap::<(), ()>::new());
+
+        let cmd = command
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| vec!["sh".to_string(), "-c".to_string(), line.to_string()]);
+
+        let config = ContainerConfig {
+            image: Some(image.to_string()),
+            cmd,
+            env: Some(env.drain().map(|(k, v)| format!("{k}={v}")).collect()),
+            working_dir: match kind {
+                "static" | "php" => None,
+                _ => Some("/app".to_string()),
+            },
+            exposed_ports: Some(exposed),
+            host_config: Some(HostConfig {
+                binds: Some(vec![self.volume_bind(&dir, mount)]),
+                port_bindings: Some(bindings),
+                restart_policy: Some(RestartPolicy {
+                    name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
+                    maximum_retry_count: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        self.client
+            .create_container(
+                Some(CreateContainerOptions {
+                    name: name.as_str(),
+                    platform: None,
+                }),
+                config,
+            )
+            .await
+            .map_err(|err| ApiError::internal(format!("create_container: {err}")))?;
+        self.client
+            .start_container(name.as_str(), None::<StartContainerOptions<String>>)
+            .await
+            .map_err(|err| ApiError::internal(format!("start_container: {err}")))?;
+        Ok(())
+    }
+
+    /// Start, stop or restart a website container.
+    pub async fn website_action(&self, name: &str, action: &str) -> ApiResult<()> {
+        match action {
+            "start" => self
+                .client
+                .start_container(name, None::<StartContainerOptions<String>>)
+                .await
+                .map_err(|err| ApiError::internal(format!("start_container: {err}")))?,
+            "stop" => self
+                .client
+                .stop_container(name, Some(StopContainerOptions { t: 10 }))
+                .await
+                .map_err(|err| ApiError::internal(format!("stop_container: {err}")))?,
+            "restart" => {
+                let _ = self
+                    .client
+                    .stop_container(name, Some(StopContainerOptions { t: 10 }))
+                    .await;
+                self.client
+                    .start_container(name, None::<StartContainerOptions<String>>)
+                    .await
+                    .map_err(|err| ApiError::internal(format!("start_container: {err}")))?;
+            }
+            _ => return Err(ApiError::bad("Unknown website action.")),
+        }
+        Ok(())
+    }
+
+    /// Remove the website container and, when asked, its files.
+    pub async fn remove_website(&self, id: &str, delete_files: bool) -> ApiResult<()> {
+        let name = website_container_name(id);
+        let _ = self
+            .client
+            .remove_container(
+                name.as_str(),
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        if delete_files {
+            let dir = self.cfg.storage_dir().join("websites").join(id);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+
+    /// Rewrite the Caddyfile for all website domains and reload the proxy.
+    ///
+    /// The proxy is one small `caddy:2-alpine` container. Caddy gets and
+    /// renews HTTPS certificates (Let's Encrypt, or its own CA for
+    /// `internal`) and forwards each domain to its site container.
+    pub async fn sync_proxy(&self, email: Option<&str>, sites: &[ProxySite]) -> ApiResult<()> {
+        let proxy_dir = self.cfg.storage_dir().join("websites").join("proxy");
+        let data_dir = proxy_dir.join("data");
+        let config_dir = proxy_dir.join("config");
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|err| ApiError::internal(format!("proxy data dir: {err}")))?;
+        std::fs::create_dir_all(&config_dir)
+            .map_err(|err| ApiError::internal(format!("proxy config dir: {err}")))?;
+
+        let caddyfile = proxy_dir.join("Caddyfile");
+        let mut content = String::new();
+        if let Some(mail) = email.map(str::trim).filter(|value| !value.is_empty()) {
+            content.push_str(&format!("{{\n\temail {mail}\n}}\n\n"));
+        }
+        for site in sites {
+            let prefix = if site.ssl == "none" { "http://" } else { "" };
+            content.push_str(&format!("{prefix}{} {{\n", site.domain));
+            if site.ssl == "internal" {
+                content.push_str("\ttls internal\n");
+            }
+            content.push_str(&format!("\treverse_proxy {}\n}}\n\n", site.upstream));
+        }
+        if sites.is_empty() {
+            content.push_str("# No website domains yet.\n:8080 {\n\trespond \"Airlink proxy ready\"\n}\n");
+        }
+        fsops::write_file_atomic(&caddyfile, content.as_bytes())
+            .map_err(|err| ApiError::internal(format!("Caddyfile write failed: {err}")))?;
+
+        // Recreate the proxy so it always loads the fresh Caddyfile.
+        let _ = self
+            .client
+            .remove_container(
+                PROXY_CONTAINER,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        if sites.is_empty() {
+            return Ok(());
+        }
+
+        self.ensure_image(PROXY_IMAGE, PROXY_CONTAINER, &EventBus::new())
+            .await?;
+
+        let mut bindings = HashMap::new();
+        bindings.insert(
+            "80/tcp".to_string(),
+            Some(vec![PortBinding {
+                host_ip: None,
+                host_port: Some("80".to_string()),
+            }]),
+        );
+        bindings.insert(
+            "443/tcp".to_string(),
+            Some(vec![PortBinding {
+                host_ip: None,
+                host_port: Some("443".to_string()),
+            }]),
+        );
+        bindings.insert(
+            "443/udp".to_string(),
+            Some(vec![PortBinding {
+                host_ip: None,
+                host_port: Some("443".to_string()),
+            }]),
+        );
+
+        let config = ContainerConfig {
+            image: Some(PROXY_IMAGE.to_string()),
+            exposed_ports: Some(
+                ["80/tcp", "443/tcp", "443/udp"]
+                    .iter()
+                    .map(|port| (port.to_string(), HashMap::<(), ()>::new()))
+                    .collect(),
+            ),
+            host_config: Some(HostConfig {
+                binds: Some(vec![
+                    self.volume_bind(&caddyfile, "/etc/caddy/Caddyfile"),
+                    self.volume_bind(&data_dir, "/data"),
+                    self.volume_bind(&config_dir, "/config"),
+                ]),
+                port_bindings: Some(bindings),
+                // Lets the proxy reach site containers through their host port.
+                extra_hosts: Some(vec!["host.docker.internal:host-gateway".to_string()]),
+                restart_policy: Some(RestartPolicy {
+                    name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
+                    maximum_retry_count: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        self.client
+            .create_container(
+                Some(CreateContainerOptions {
+                    name: PROXY_CONTAINER,
+                    platform: None,
+                }),
+                config,
+            )
+            .await
+            .map_err(|err| ApiError::internal(format!("proxy create_container: {err}")))?;
+        self.client
+            .start_container(PROXY_CONTAINER, None::<StartContainerOptions<String>>)
+            .await
+            .map_err(|err| ApiError::internal(format!("proxy start_container: {err}")))?;
+        Ok(())
+    }
+}
+
+/// Container name used for a website (also its folder name on the node).
+pub fn website_container_name(id: &str) -> String {
+    format!("airlink-web-{id}")
+}
+
+/// Name of the reverse proxy container that serves website domains.
+pub const PROXY_CONTAINER: &str = "airlink-proxy";
+const PROXY_IMAGE: &str = "caddy:2-alpine";
+
+/// Parameters for creating or recreating a website container.
+pub struct WebsiteDeploy<'a> {
+    pub id: &'a str,
+    pub kind: &'a str,
+    pub image: &'a str,
+    pub container_port: u16,
+    pub host_port: u16,
+    pub env: HashMap<String, String>,
+    pub command: Option<&'a str>,
+}
+
+/// One domain route for the Caddy proxy.
+pub struct ProxySite {
+    pub domain: String,
+    pub upstream: String,
+    pub ssl: String,
 }
 
 /// Split `registry:5000/name:tag` into (`registry:5000/name`, `tag`).
@@ -977,6 +1269,25 @@ pub fn resolve_start_command(command: &str, env: &HashMap<String, String>) -> St
                 continue;
             }
             out.push_str("{{");
+            rest = after;
+            continue;
+        }
+
+        // Bash-style ${VAR} replacement.
+        if let Some(idx) = rest.find("${") {
+            out.push_str(&rest[..idx]);
+            let after = &rest[idx + 2..];
+            if let Some(end) = after.find('}') {
+                let name = &after[..end];
+                if let Some(value) = env.get(name) {
+                    out.push_str(value);
+                } else {
+                    log_warn!("Variable \"{name}\" not found in environment (${{}} style).");
+                }
+                rest = &after[end + 1..];
+                continue;
+            }
+            out.push_str("${");
             rest = after;
             continue;
         }

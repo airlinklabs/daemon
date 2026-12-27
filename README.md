@@ -1,8 +1,8 @@
-# Airlinkd (Rust) — `daemon-v2`
+# Airlinkd (Rust) - `daemon-v2`
 
 **Cross-platform rewrite of the Airlink node daemon.** Same HTTP API, same
 WebSocket protocol, same `.env` variables and the same security layers as
-[`../daemon`](../daemon) — delivered as a single native binary for Linux,
+[`../daemon`](../daemon) - delivered as a single native binary for Linux,
 macOS and Windows, with no Node runtime, no `npm install` and no native
 addons to compile.
 
@@ -17,7 +17,7 @@ airlinkd dev watch  # developer CLI: rebuild + restart on change
 
 | | Node daemon (`../daemon`) | Rust daemon (`daemon-v2`) |
 |---|---|---|
-| Runtime | Node.js 18+, `npm install` | none — static binary |
+| Runtime | Node.js 18+, `npm install` | none - static binary |
 | Deploy | clone + install + pm2 | download `airlinkd.exe`, run |
 | Platforms | Linux first, Windows patched at runtime | Linux, macOS, Windows first-class |
 | File sandbox | native addons (`secure_open`, `rename_at`) | portable path resolver, `O_NOFOLLOW` on unix |
@@ -57,7 +57,7 @@ or copy `example.env` to `.env` and set at minimum:
 | Variable | Default | Description |
 |---|---|---|
 | `port` | `3002` | HTTP/WebSocket listen port |
-| `key` | *(default key)* | Shared secret — must match the panel node key |
+| `key` | *(default key)* | Shared secret - must match the panel node key |
 | `remote` | `localhost` | Hostname advertised to clients (SFTP, panel) |
 | `DEBUG` | `false` | Verbose logging |
 | `environment` | `development` | `development` enables stack traces |
@@ -79,6 +79,28 @@ or copy `example.env` to `.env` and set at minimum:
 
 Windows: double-click `airlinkd.exe`, or run it from PowerShell. macOS may
 require `xattr -d com.apple.quarantine ./airlinkd` on the downloaded binary.
+
+---
+
+## Fast start scripts
+
+`scripts/` has a start script for every platform. A script creates `.env` with a
+random key on the first run, builds the binary when it is missing, and then
+starts the daemon.
+
+| Platform | Start the daemon |
+|---|---|
+| Windows | double-click `scripts\start-windows.bat` |
+| Linux | `./scripts/start-linux.sh` |
+| macOS | `./scripts/start-macos.sh` |
+
+- Add `dev` to rebuild and restart on source changes: `./scripts/start-linux.sh dev`
+  or `scripts\start-windows.bat dev`.
+- Extra flags go to `airlinkd serve`: `./scripts/start.sh --port 3002 --debug`.
+- `scripts/start.sh` holds the shared Linux and macOS logic. On macOS, run
+  `chmod +x scripts/*.sh` once if the files lost their execute bit.
+- `scripts/start-windows.bat` calls `scripts/start-windows.ps1` with PowerShell.
+  If the daemon stops with an error, the window stays open to show it.
 
 ---
 
@@ -104,7 +126,7 @@ What this means in practice:
 - `volumes/<id>` is bind-mounted into containers the way Docker Desktop
   expects on Windows and macOS.
 - Backups, zips, unzips, 7z extraction and radar bundles are produced
-  identically on all three platforms — no `unzip`, `tar`, WinRAR or
+  identically on all three platforms - no `unzip`, `tar`, WinRAR or
   `explorer.exe` dependency. Only `.rar` needs a host tool (UnRAR, 7-Zip or
   `unar`), which is located in the usual install paths as well as on `PATH`.
 - `.tar.gz` restore, `zip` extraction and radar zips all refuse entries that
@@ -123,26 +145,26 @@ daemon, before any handler:
 IP allowlist → HTTP basic auth → HMAC-SHA256 signature → rate limit → media type
 ```
 
-- **Basic auth** — username `Airlink`, password = `key`, compared in constant
+- **Basic auth** - username `Airlink`, password = `key`, compared in constant
   time. Missing credentials get `401` with `WWW-Authenticate`.
-- **HMAC signing** — payload `{timestamp}:{METHOD}:{path}:{body}`, headers
+- **HMAC signing** - payload `{timestamp}:{METHOD}:{path}:{body}`, headers
   `X-Airlink-Timestamp` / `X-Airlink-Signature`, ±30 s replay window,
   constant-time verification. Permissive by default (unsigned requests are
   logged), strict when `REQUIRE_HMAC=true`. Both the raw body and the
   compact re-serialised JSON are accepted, so panel versions that sign
   `JSON.stringify(body)` keep working.
-- **IP allowlist** — `ALLOWED_IPS` rejects everything else with `403` before
+- **IP allowlist** - `ALLOWED_IPS` rejects everything else with `403` before
   auth logic runs.
-- **Rate limiting** — 300 requests/minute/IP by default.
-- **Media type filter** — mutating requests with an unhandled content type get
+- **Rate limiting** - 300 requests/minute/IP by default.
+- **Media type filter** - mutating requests with an unhandled content type get
   `415`.
-- **Headers** — `nosniff`, `DENY` framing, no-referrer, CORP, plus an
+- **Headers** - `nosniff`, `DENY` framing, no-referrer, CORP, plus an
   `x-airlinkd-version` marker.
-- **Filesystem sandbox** — every path is split into components, `..`, drive
+- **Filesystem sandbox** - every path is split into components, `..`, drive
   letters and NTFS stream names are refused, symlinks are refused at every
   level, and the resolved path must stay inside `volumes/<id>`. Backup
   download/restore/delete paths are constrained to `backups/`.
-- **WebSockets** — authenticated by the first `auth` frame with the node key
+- **WebSockets** - authenticated by the first `auth` frame with the node key
   (constant time), 30 s auth deadline, container IDs validated.
 
 ---
@@ -191,18 +213,18 @@ WS     /containerevents/:id         lifecycle events
 
 The daemon is built to make panel requests cheap:
 
-- **Docker connection pool** — one bollard client for the whole process, no
+- **Docker connection pool** - one bollard client for the whole process, no
   per-request socket setup.
-- **Container state cache** — `GET /container/status` answers from an
+- **Container state cache** - `GET /container/status` answers from an
   in-memory map kept current by Docker's event stream; `inspect` is only a
   fallback.
-- **Category map** — extension → category is loaded once at startup instead
+- **Category map** - extension → category is loaded once at startup instead
   of reading a JSON file per directory entry.
-- **Listing cache** — identical `(container, path)` listings inside 1 s are
+- **Listing cache** - identical `(container, path)` listings inside 1 s are
   served from memory.
-- **Stats sampling** — host stats are sampled on a timer; `/stats` reads
+- **Stats sampling** - host stats are sampled on a timer; `/stats` reads
   memory, it never touches the filesystem.
-- **Blocking work off the reactor** — directory walks, zips and tarballs run
+- **Blocking work off the reactor** - directory walks, zips and tarballs run
   on `spawn_blocking` so HTTP and WebSocket traffic is never stalled.
 - **gzip compression** for large JSON responses, `TCP_NODELAY` on the
   Minecraft ping, release profile with `lto = "thin"`, `codegen-units = 1`.
@@ -325,11 +347,11 @@ git push origin v2.0.0
   tar and tar.gz are fully built in.
 - **Docker must be running** for container routes; the daemon boots anyway and
   retries the connection every 5 s instead of exiting.
-- **PM2/systemd** are no longer required — run the binary directly. On Linux,
+- **PM2/systemd** are no longer required - run the binary directly. On Linux,
   a systemd unit can simply point `ExecStart` at the binary.
 
 ---
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+MIT - see [`LICENSE`](LICENSE).

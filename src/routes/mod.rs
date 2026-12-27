@@ -4,6 +4,7 @@ pub mod instances;
 pub mod minecraft;
 pub mod radar;
 pub mod sftp;
+pub mod websites;
 
 use axum::Router;
 
@@ -17,4 +18,5 @@ pub fn api_router() -> Router<SharedState> {
         .merge(minecraft::router())
         .merge(radar::router())
         .merge(sftp::router())
+        .merge(websites::router())
 }

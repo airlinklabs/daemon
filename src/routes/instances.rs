@@ -133,16 +133,21 @@ async fn install(
                     log_warn!("Invalid script entry: {script}");
                     continue;
                 };
-                let resolved = resolve_start_command(url, &env);
-                if resolved.is_empty() {
+                let resolved_url = resolve_start_command(url, &env);
+                if resolved_url.is_empty() {
                     log_warn!("Failed to resolve URL for script: {file_name}");
+                    continue;
+                }
+                let resolved_file_name = resolve_start_command(file_name, &env);
+                if resolved_file_name.is_empty() {
+                    log_warn!("Failed to resolve file name for script: {file_name}");
                     continue;
                 }
                 let apply_vars = script
                     .get("ALVKT")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                download_script(&state, &id, &resolved, file_name, &env, apply_vars).await?;
+                download_script(&state, &id, &resolved_url, &resolved_file_name, &env, apply_vars).await?;
             }
         }
         Ok(())

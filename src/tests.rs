@@ -388,7 +388,7 @@ async fn file_lifecycle_over_http() {
     );
     assert!(volume.join("server.properties.bak").is_file());
 
-    // DELETE carries its payload in the body — the guard must forward it.
+    // DELETE carries its payload in the body - the guard must forward it.
     assert_eq!(
         server
             .delete(
