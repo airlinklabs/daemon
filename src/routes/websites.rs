@@ -13,6 +13,7 @@ use axum::{Json, Router};
 use base64::Engine;
 use serde_json::{json, Value};
 
+use crate::archive;
 use crate::docker::{website_container_name, ProxySite, WebsiteDeploy};
 use crate::error::{ApiError, ApiResult};
 use crate::fsops::{self, Entry, MAX_LIST_ENTRIES};
@@ -30,6 +31,7 @@ pub fn router() -> Router<SharedState> {
         .route("/websites/files/download", get(download_file))
         .route("/websites/files/mkdir", post(mkdir_file))
         .route("/websites/files/rename", post(rename_file))
+        .route("/websites/files/zip", post(zip_files))
         .route("/websites/status", get(status))
         .route("/websites/logs", get(logs))
         .route("/websites/domains/sync", post(sync_domains))
@@ -271,6 +273,55 @@ async fn delete_file(
             .map_err(|err| ApiError::internal(format!("delete failed: {err}")))?;
     }
     Ok(Json(json!({ "message": "File removed." })))
+}
+
+/// Creates a zip archive from selected files or folders inside the website folder.
+async fn zip_files(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let id = require_id(&body)?;
+    let zipname = text_field(&body, "zipname")
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "archive".to_string());
+    let raw_paths: Vec<String> = match body.get("paths").or_else(|| body.get("path")) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|value| value.as_str().map(|text| text.to_string()))
+            .collect(),
+        Some(Value::String(single)) => single
+            .split(',')
+            .map(|part| part.trim().to_string())
+            .filter(|part| !part.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let volume = state.docker.website_dir(&id);
+    let mut sources: Vec<(std::path::PathBuf, String)> = Vec::new();
+    for raw in &raw_paths {
+        let clean = raw.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let Ok(full) = fsops::resolve_in_base(&volume, clean, true) else {
+            continue;
+        };
+        sources.push((
+            full,
+            clean.trim_start_matches(['/', '\\']).to_string(),
+        ));
+    }
+    if sources.is_empty() {
+        return Err(ApiError::bad("No files selected."));
+    }
+    let safe_name = zipname.replace(['/', '\\'], "_");
+    let zip_path = volume.join(format!("{safe_name}.zip"));
+    let zip_for_task = zip_path.clone();
+    tokio::task::spawn_blocking(move || archive::create_zip(&zip_for_task, &sources))
+        .await
+        .map_err(|e| ApiError::internal(format!("zip task failed: {e}")))??;
+    Ok(Json(json!({ "message": "Archive created." })))
 }
 
 fn query_id(query: &HashMap<String, String>) -> ApiResult<String> {
