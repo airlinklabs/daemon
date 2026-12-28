@@ -5,6 +5,7 @@
 //! their HTTPS certificates.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use axum::extract::{Query, State};
 use axum::routing::{get, post};
@@ -14,7 +15,7 @@ use serde_json::{json, Value};
 
 use crate::docker::{website_container_name, ProxySite, WebsiteDeploy};
 use crate::error::{ApiError, ApiResult};
-use crate::fsops;
+use crate::fsops::{self, Entry, MAX_LIST_ENTRIES};
 use crate::state::SharedState;
 
 pub fn router() -> Router<SharedState> {
@@ -24,6 +25,11 @@ pub fn router() -> Router<SharedState> {
         .route("/websites/remove", post(remove))
         .route("/websites/files", post(write_files))
         .route("/websites/files/delete", post(delete_file))
+        .route("/websites/files/list", get(list_files))
+        .route("/websites/files/content", get(read_file))
+        .route("/websites/files/download", get(download_file))
+        .route("/websites/files/mkdir", post(mkdir_file))
+        .route("/websites/files/rename", post(rename_file))
         .route("/websites/status", get(status))
         .route("/websites/logs", get(logs))
         .route("/websites/domains/sync", post(sync_domains))
@@ -265,6 +271,192 @@ async fn delete_file(
             .map_err(|err| ApiError::internal(format!("delete failed: {err}")))?;
     }
     Ok(Json(json!({ "message": "File removed." })))
+}
+
+fn query_id(query: &HashMap<String, String>) -> ApiResult<String> {
+    let id = query
+        .get("id")
+        .cloned()
+        .ok_or_else(|| ApiError::bad("A website id is required."))?;
+    fsops::require_container_id(&id)?;
+    Ok(id)
+}
+
+fn relative_path(value: Option<&String>) -> String {
+    value.cloned().unwrap_or_else(|| "/".to_string())
+}
+
+/// Lists files and folders inside the website folder.
+async fn list_files(
+    State(state): State<SharedState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let id = query_id(&query)?;
+    let relative = relative_path(query.get("path"));
+    let filter = query.get("filter").cloned().filter(|f| !f.is_empty());
+    let payload = tokio::task::spawn_blocking({
+        let state = state.clone();
+        move || -> ApiResult<Value> {
+            let base = state.docker.website_dir(&id);
+            let target = fsops::resolve_in_base(&base, &relative, true)?;
+            let read_dir = std::fs::read_dir(&target)
+                .map_err(|e| ApiError::internal(format!("Error listing directory: {e}")))?;
+            let mut entries: Vec<Entry> = Vec::new();
+            for item in read_dir.flatten() {
+                if entries.len() >= MAX_LIST_ENTRIES {
+                    break;
+                }
+                let name = item.file_name().to_string_lossy().to_string();
+                if let Some(filter) = filter.as_deref() {
+                    if !name.contains(filter) {
+                        continue;
+                    }
+                }
+                let path = item.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let is_dir = meta.is_dir();
+                let size = if is_dir {
+                    fsops::directory_size(&path, 20)
+                } else {
+                    meta.len()
+                };
+                let extension = if is_dir {
+                    None
+                } else {
+                    Path::new(&name)
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_string())
+                };
+                let category = extension.as_deref().and_then(|ext| state.category_for(ext));
+                entries.push(Entry {
+                    name,
+                    kind: if is_dir { "directory" } else { "file" }.to_string(),
+                    extension,
+                    category,
+                    size,
+                });
+            }
+            serde_json::to_value(entries).map_err(|e| ApiError::internal(e.to_string()))
+        }
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("listing task failed: {e}")))??;
+    Ok(Json(payload))
+}
+
+/// Reads one text file from the website folder.
+async fn read_file(
+    State(state): State<SharedState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult<axum::response::Response> {
+    let id = query_id(&query)?;
+    let relative = relative_path(query.get("path"));
+    let base = state.docker.website_dir(&id);
+    let path = fsops::resolve_in_base(&base, &relative, true)?;
+    let bytes = tokio::task::spawn_blocking({
+        let portable = state.cfg.compat.portable();
+        move || -> std::io::Result<Vec<u8>> {
+            use std::io::Read;
+            let mut file = fsops::open_read(&path, portable)?;
+            let mut buffer = Vec::new();
+            file.read_to_end(&mut buffer)?;
+            Ok(buffer)
+        }
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("read task failed: {e}")))?
+    .map_err(|_| ApiError::not_found("File content could not be read or is not a text file."))?;
+
+    use axum::response::IntoResponse;
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
+        String::from_utf8_lossy(&bytes).to_string(),
+    )
+        .into_response())
+}
+
+/// Downloads one file from the website folder.
+async fn download_file(
+    State(state): State<SharedState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult<axum::response::Response> {
+    let id = query_id(&query)?;
+    let relative = relative_path(query.get("path"));
+    let base = state.docker.website_dir(&id);
+    let path = fsops::resolve_in_base(&base, &relative, true)?;
+    if path.is_dir() {
+        return Err(ApiError::bad("Path is a directory."));
+    }
+    crate::routes::instances::file_response(&path, "application/octet-stream").await
+}
+
+/// Creates a folder inside the website folder.
+async fn mkdir_file(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let id = require_id(&body)?;
+    let relative = body_string_value(&body, "path").unwrap_or_default();
+    let components = fsops::safe_components(&relative)?;
+    if components.is_empty() {
+        return Err(ApiError::bad("A folder path is required."));
+    }
+    let base = state.docker.website_dir(&id);
+    let path = fsops::resolve_in_base(&base, &relative, false)?;
+    std::fs::create_dir_all(&path)
+        .map_err(|e| ApiError::internal(format!("mkdir failed: {e}")))?;
+    Ok(Json(json!({ "message": "Directory created.", "path": relative })))
+}
+
+fn body_string_value(body: &Value, key: &str) -> Option<String> {
+    body.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+}
+
+/// Renames a file or folder inside the website folder.
+async fn rename_file(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let id = require_id(&body)?;
+    let old_relative = body_string_value(&body, "path").unwrap_or_default();
+    let new_relative = match body_string_value(&body, "newPath") {
+        Some(value) if !value.trim().is_empty() => value,
+        _ => {
+            let name = body_string_value(&body, "newName")
+                .ok_or_else(|| ApiError::bad("New path is required."))?;
+            let components = fsops::safe_components(&old_relative)?;
+            let parent = if components.len() > 1 {
+                components[..components.len() - 1].join("/")
+            } else {
+                String::new()
+            };
+            if parent.is_empty() {
+                name
+            } else {
+                format!("{parent}/{name}")
+            }
+        }
+    };
+    let base = state.docker.website_dir(&id);
+    let old_path = fsops::resolve_in_base(&base, &old_relative, true)?;
+    let new_path = fsops::resolve_in_base(&base, &new_relative, false)?;
+    if new_path.exists() {
+        let message = if new_path.is_dir() { "Folder already exists" } else { "File already exists" };
+        return Err(ApiError::bad(message));
+    }
+    if let Some(parent) = new_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(&old_path, &new_path)?;
+    Ok(Json(json!({ "message": "File successfully renamed." })))
 }
 
 /// Push the full domain list of a node to the Caddy proxy.

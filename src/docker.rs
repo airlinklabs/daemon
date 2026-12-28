@@ -240,19 +240,6 @@ impl DockerApi {
 
         bus.emit(id, "creating", "Creating container");
 
-        // Pre-write eula=true so Minecraft servers don't exit on first boot.
-        let eula = volume.join("eula.txt");
-        let needs_eula = match std::fs::read_to_string(&eula) {
-            Ok(contents) => !contents.contains("eula=true"),
-            Err(_) => true,
-        };
-        if needs_eula {
-            let _ = std::fs::write(
-                &eula,
-                "#By installing Minecraft you agree to the EULA\neula=true\n",
-            );
-        }
-
         let entrypoint = self.wrapper_script(image, &volume).await;
 
         env.insert("PS1".into(), "airlinkd~ ".into());
