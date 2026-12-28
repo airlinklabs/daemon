@@ -14,6 +14,7 @@ mod events;
 mod fsops;
 mod logging;
 mod minecraft;
+mod qemu;
 mod radar;
 mod routes;
 mod security;

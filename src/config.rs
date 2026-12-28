@@ -59,6 +59,8 @@ pub struct Config {
     pub max_body_bytes: usize,
     pub max_requests_per_minute: u32,
     pub skip_docker_check: bool,
+    /// Experimental QEMU support (disk pool + virtual machines).
+    pub qemu: bool,
 }
 
 /// CLI overrides (`--port`, `--compat`, …) take precedence over everything.
@@ -154,6 +156,31 @@ impl Env {
     }
 }
 
+/// Reads `qemu` from `<data_dir>/config.json` or `<data_dir>/storage/config.json`.
+fn config_file_qemu(data_dir: &PathBuf) -> bool {
+    for path in [data_dir.join("config.json"), data_dir.join("storage").join("config.json")] {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if let Some(flag) = value.get("qemu") {
+            let enabled = match flag {
+                serde_json::Value::Bool(b) => *b,
+                serde_json::Value::String(s) => matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                ),
+                serde_json::Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                _ => false,
+            };
+            return enabled;
+        }
+    }
+    false
+}
+
 pub const DEFAULT_KEY: &str = "00000000000000000000000000000000";
 
 impl Config {
@@ -214,7 +241,12 @@ impl Config {
 
         let skip_docker_check = env.bool("SKIP_DOCKER_CHECK", false);
 
+        // `qemu=true` can come from the environment/.env or from config.json.
+        // It is only enabled when explicitly set to a truthy value.
+        let qemu = env.bool("QEMU", false) || config_file_qemu(&data_dir);
+
         Ok(Config {
+            qemu,
             skip_docker_check,
             remote: env.get("remote", "localhost"),
             key,
@@ -267,6 +299,7 @@ impl Config {
             "dockerHost": self.docker_host,
             "compatMode": self.compat.as_str(),
             "statsIntervalMs": self.stats_interval_ms,
+            "qemu": self.qemu,
             "key": if self.key == DEFAULT_KEY { "[default-key]" } else { "[redacted]" },
         })
     }

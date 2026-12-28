@@ -2,6 +2,7 @@ pub mod core;
 pub mod file_system;
 pub mod instances;
 pub mod minecraft;
+pub mod qemu;
 pub mod radar;
 pub mod sftp;
 pub mod websites;
@@ -16,6 +17,7 @@ pub fn api_router() -> Router<SharedState> {
         .merge(instances::router())
         .merge(file_system::router())
         .merge(minecraft::router())
+        .merge(qemu::router())
         .merge(radar::router())
         .merge(sftp::router())
         .merge(websites::router())

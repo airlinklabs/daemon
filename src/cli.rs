@@ -174,6 +174,7 @@ fn fallback_config() -> Config {
         max_body_bytes: 100 * 1024 * 1024,
         max_requests_per_minute: 300,
         skip_docker_check: true,
+        qemu: false,
     }
 }
 
