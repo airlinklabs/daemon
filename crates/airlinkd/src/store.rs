@@ -114,6 +114,12 @@ impl Store {
         )?;
         Ok(slot)
     }
+    /// The disk that keeps a server this node knows.
+    pub fn storage_of(&self, id: &str) -> R<Option<String>> {
+        let b: Option<Vec<u8>> =
+            self.c().query_row("select spec from servers where id = ?1", [id], |r| r.get(0)).optional()?;
+        Ok(b.map(|b| ServerSpec::decode(&*b).unwrap_or_default().storage))
+    }
     pub fn set_state(&self, id: &str, state: &str, desired: bool) -> R<()> {
         self.c()
             .execute("update servers set state = ?2, desired = ?3 where id = ?1", params![id, state, desired])

@@ -148,7 +148,7 @@ impl Server {
         _desired: bool,
     ) -> anyhow::Result<Arc<Self>> {
         use std::os::unix::fs::PermissionsExt;
-        let dir = app.cfg.data_dir.join("servers").join(&spec.id);
+        let dir = crate::storage::server_dir(app, &spec.storage, &spec.id)?;
         let uid = app.cfg.docker.uid_base + slot;
         std::fs::create_dir_all(dir.join("files"))?;
         for d in ["trash", "versions", "uploads"] {
@@ -228,7 +228,8 @@ impl Server {
             deny: b.build().ok().filter(|g| !g.is_empty()),
         });
         if let Some(l) = &spec.limits
-            && let Err(e) = app.quota.set(&self.dir, self.slot, l.disk_bytes)
+            && let Err(e) =
+                crate::storage::quota(app, &spec.storage, &self.dir).set(&self.dir, self.slot, l.disk_bytes)
         {
             app.warn("quota", format!("Disk quota could not be set: {e}"));
         }
@@ -338,6 +339,8 @@ impl Server {
         Ok(())
     }
     async fn boot(self: &Arc<Self>, app: &Arc<App>, spec: &Arc<ServerSpec>) -> anyhow::Result<()> {
+        // Without its disk the folder would be empty, and the server would begin from scratch.
+        crate::storage::server_dir(app, &spec.storage, &self.id)?;
         let name = self.container();
         let _slot = app.starts.acquire().await?;
         let limits = spec.limits.clone().unwrap_or_default();
@@ -900,7 +903,7 @@ fn explain(tail: &[String]) -> &'static str {
     }
 }
 pub async fn power(app: &Arc<App>, id: &str, action: &str) -> anyhow::Result<()> {
-    let s = app.server(id).ok_or_else(|| anyhow::anyhow!("not_found"))?;
+    let s = app.server(id).ok_or_else(|| crate::storage::absent(app, id))?;
     match action {
         "start" | "restart" => {
             if action == "start" && s.is_active() {

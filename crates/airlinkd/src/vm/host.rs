@@ -99,6 +99,25 @@ pub fn mounts() -> Vec<MountPoint> {
         })
         .collect()
 }
+/// The folder that is always there, and the disk it is on. That disk is not offered a second time.
+fn data_folder(app: &App) -> Value {
+    let dir = app.cfg.data_dir.canonicalize().unwrap_or_else(|_| app.cfg.data_dir.clone());
+    let mount = std::fs::read_to_string("/proc/mounts")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split(' ').nth(1))
+        .filter(|m| dir.starts_with(m))
+        .max_by_key(|m| m.len())
+        .unwrap_or("/")
+        .to_owned();
+    let f = rustix::fs::statvfs(&dir).ok();
+    json!({
+        "path": app.cfg.data_dir,
+        "mount": mount,
+        "total": f.as_ref().map_or(0, |f| f.f_blocks * f.f_frsize),
+        "free": f.as_ref().map_or(0, |f| f.f_bavail * f.f_frsize),
+    })
+}
 fn parse_mounts(text: &str) -> Vec<(String, String, String)> {
     let mut seen = std::collections::HashSet::new();
     text.lines()
@@ -394,6 +413,7 @@ pub async fn check(app: &Arc<App>) -> Value {
         "disks": parse_blank(&blocks),
         "spaces": lvm.spaces,
         "drives": parse_drives(&blocks, &lvm),
+        "data": data_folder(app),
         "addresses": addresses,
         "fingerprint": super::peer::fingerprint(app).unwrap_or_default(),
     })

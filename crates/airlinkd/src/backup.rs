@@ -409,7 +409,7 @@ pub fn storage(app: &Arc<App>, server: &str, r: &BackupRepo) -> anyhow::Result<S
         "invalid repository id"
     );
     Ok(match r.kind.as_str() {
-        "local" => Storage::Local(app.cfg.backup_dir().join(server).join(&r.repo_id)),
+        "local" => Storage::Local(crate::storage::backups(app, server, &r.storage)?.join(&r.repo_id)),
         "panel" => Storage::Panel {
             app: app.clone(),
             repo: r.repo_id.clone(),
@@ -512,6 +512,9 @@ pub async fn save(c: &Arc<Ctx>, root: Root, store: Storage, repo: BackupRepo, j:
 }
 pub async fn create(c: Arc<Ctx>, j: BackupJob) -> Done {
     let repo = j.repo.clone().ok_or_else(|| Fail::new("invalid", "missing repository"))?;
+    if repo.kind == "local" {
+        crate::storage::gather_backups(&c, &repo.storage).await?;
+    }
     let store = storage(&c.app, &c.server.id, &repo)?;
     let _busy = if j.consistent && !c.server.is_active() { Some(c.server.reserve("backup")?) } else { None };
     c.phase("preparing");

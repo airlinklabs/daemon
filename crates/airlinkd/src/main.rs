@@ -20,6 +20,7 @@ mod server;
 mod sftp;
 mod sleep;
 mod stats;
+mod storage;
 mod store;
 mod transfer;
 mod vm;
@@ -106,6 +107,7 @@ async fn run(path: &Path) -> anyhow::Result<()> {
     tokio::spawn(stats::run(app.clone()));
     tokio::spawn(stats::upkeep(app.clone()));
     tokio::spawn(stats::players(app.clone()));
+    tokio::spawn(storage::watch(app.clone()));
     vm::load(&app);
     tokio::spawn(link::run(app.clone()));
     let a = app.clone();

@@ -877,7 +877,8 @@ async fn transfer(a: S, e: E, h: HeaderMap, q: Q, id: P) -> Res {
     }
     let busy = c.server.reserve("transfer").map_err(|_| ApiErr::new(409, "server_busy"))?;
     if q.get("part").is_some_and(|p| p == "backups") {
-        let dir = c.app.cfg.backup_dir().join(&c.server.id);
+        let dir = crate::storage::backups(&c.app, &c.server.id, "")
+            .map_err(|_| ApiErr::new(409, "storage_missing"))?;
         std::fs::create_dir_all(&dir)?;
         let r = airlink_fs::Root::open(&dir, 0, 0)?;
         return Ok(stream(move |w| {
@@ -915,7 +916,7 @@ async fn backup(
     let store = crate::backup::storage(
         &c.app,
         &c.server.id,
-        &airlink_proto::BackupRepo { repo_id: b.repo, kind: b.kind, password: String::new() },
+        &airlink_proto::BackupRepo { repo_id: b.repo, kind: b.kind, ..Default::default() },
     )
     .map_err(|_| ApiErr::new(422, "invalid_repository"))?;
     let fail = |f: crate::jobs::Fail| {

@@ -4,6 +4,7 @@ This project follows [semantic versioning](https://semver.org). The newest versi
 
 ## [Unreleased]
 
+- **Storage for servers and backups:** other disks can keep the files of servers and their local backups. Servers move between disks with all their files, permissions and times. If a disk is missing, its servers wait for it instead of starting empty
 - **Disks for virtual machines:** the node reports every disk and what it is used for. Free space in LVM, also in thin pools as on Proxmox, can become a storage. It gets a new volume, existing ones stay untouched
 
 ## [3.0.0-beta.1]

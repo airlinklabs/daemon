@@ -85,7 +85,7 @@ impl App {
     pub fn servers(&self) -> Vec<Arc<Server>> {
         self.servers.read().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
     }
-    fn insert(&self, s: Arc<Server>) {
+    pub fn insert(&self, s: Arc<Server>) {
         self.servers.write().unwrap_or_else(|e| e.into_inner()).insert(s.id.clone(), s);
     }
 
@@ -162,12 +162,19 @@ impl App {
         }
         Ok(())
     }
+    pub fn is_removing(&self, id: &str) -> bool {
+        self.removing.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id)
+    }
     /// Makes the wanted state of one server real. Old generations are ignored.
-    pub fn apply(self: &Arc<Self>, spec: ServerSpec) -> anyhow::Result<()> {
+    pub fn apply(self: &Arc<Self>, mut spec: ServerSpec) -> anyhow::Result<()> {
         anyhow::ensure!(
             spec.id.len() == 36 && spec.id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'),
             "invalid server id"
         );
+        // The files are where this node put them. Only a job moves them.
+        if let Some(at) = self.store.storage_of(&spec.id)? {
+            spec.storage = at;
+        }
         if let Some(s) = self.server(&spec.id) {
             if spec.generation < s.spec().generation {
                 return Ok(());
@@ -219,15 +226,14 @@ impl App {
         }
         self.store.mark_removed(id)?;
         if files {
-            let dir = self.cfg.data_dir.join("servers").join(id);
             anyhow::ensure!(id.len() == 36 && !id.contains(['/', '.']), "invalid server id");
-            match tokio::fs::remove_dir_all(&dir).await {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
-            match tokio::fs::remove_dir_all(self.cfg.backup_dir().join(id)).await {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
+            // The server is only forgotten once its files are really gone, so its disk has to be there.
+            crate::storage::server_dir(self, &self.store.storage_of(id)?.unwrap_or_default(), id)?;
+            for dir in crate::storage::everywhere(self, id) {
+                match tokio::fs::remove_dir_all(&dir).await {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                }
             }
             self.store.delete_server(id)?;
         }

@@ -53,7 +53,7 @@ pub async fn receive(c: Arc<Ctx>, j: TransferReceiveJob) -> Done {
         return Ok(json!({ "size": size, "files": files }));
     }
     // Backups kept on the node itself move along with the server.
-    let dir = c.app.cfg.backup_dir().join(&c.server.id);
+    let dir = crate::storage::backup_base(&c.app, &j.backup_storage)?.join(&c.server.id);
     std::fs::create_dir_all(&dir)?;
     pull(&c, &format!("{url}?part=backups"), &j.token, airlink_fs::Root::open(&dir, 0, 0)?, false).await?;
     let (size, files) = pull(&c, &url, &j.token, c.server.files.clone(), true).await?;

@@ -231,7 +231,12 @@ pub fn start(app: &Arc<App>, j: StartJob) {
     }
     let server = app.server(&j.server_id);
     if server.is_none() && !matches!(j.job, Some(Job::Vm(_))) {
-        return fail("server_not_found", "This node does not have the server.");
+        let e = crate::storage::absent(app, &j.server_id).to_string();
+        return if e.starts_with("storage_missing") {
+            fail("storage_missing", "The disk with this server is not mounted.")
+        } else {
+            fail("server_not_found", "This node does not have the server.")
+        };
     }
     let Some(job) = j.job else {
         return fail("unsupported", "This daemon does not know this kind of job. Update it.");
@@ -279,6 +284,7 @@ async fn run(c: Arc<Ctx>, job: Job) -> Done {
     match job {
         Job::Install(j) => install(c, j).await,
         Job::Vm(j) => crate::vm::jobs::run(c, j).await,
+        Job::MoveStorage(j) => crate::storage::relocate(c, j).await,
         Job::Archive(j) => {
             c.clone()
                 .blocking(move |c| {

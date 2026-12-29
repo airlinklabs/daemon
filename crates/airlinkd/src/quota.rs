@@ -12,10 +12,14 @@ pub enum Quota {
 }
 impl Quota {
     pub fn detect(cfg: &Config) -> Self {
+        Self::of(cfg, &cfg.data_dir)
+    }
+    /// Every disk can be different.
+    pub fn of(cfg: &Config, dir: &Path) -> Self {
         if cfg.limits.quota == "scan" {
             return Self::Scan;
         }
-        let Ok(dir) = cfg.data_dir.canonicalize() else { return Self::Scan };
+        let Ok(dir) = dir.canonicalize() else { return Self::Scan };
         let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") else { return Self::Scan };
         let best = mounts
             .lines()

@@ -160,10 +160,14 @@ pub fn load(app: &Arc<App>) {
         let mut n = 0u32;
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
+            n += 1;
             if !app.vms.host().enabled {
+                // Servers and backups use the storages as well.
+                if n.is_multiple_of(12) && !app.vms.host().pools.is_empty() {
+                    report(&app).await;
+                }
                 continue;
             }
-            n += 1;
             if n.is_multiple_of(12) {
                 // Docker and other tools sometimes rebuild the firewall of the machine.
                 let _l = app.vms.net.lock().await;
@@ -399,6 +403,12 @@ pub fn log(app: &App, id: &str) -> anyhow::Result<String> {
     Ok(serde_json::json!({ "log": tty::log(app, id) }).to_string())
 }
 
+fn space(p: &Path) -> (u64, u64) {
+    rustix::fs::statvfs(p).map_or((0, 0), |f| {
+        let total = f.f_blocks * f.f_frsize;
+        (total, total.saturating_sub(f.f_bavail * f.f_frsize))
+    })
+}
 pub async fn report(app: &Arc<App>) {
     let mut vms = vec![];
     for v in app.vms.list() {
@@ -437,6 +447,10 @@ pub async fn report(app: &Arc<App>) {
         .map(|p| {
             let mut s = VmPoolStat { id: p.id.clone(), ..Default::default() };
             match pool(app, &p.id) {
+                Ok(_) if !app.vms.host().enabled => {
+                    let at = if p.mount.is_empty() { &*app.cfg.data_dir } else { Path::new(&p.mount) };
+                    (s.total, s.used) = space(at);
+                }
                 Ok(d) => {
                     let _ = std::fs::create_dir_all(&d);
                     // Machines run as their own users. A private folder on the way would lock them out.
@@ -450,10 +464,7 @@ pub async fn report(app: &Arc<App>) {
                             a.display()
                         );
                     }
-                    if let Ok(f) = rustix::fs::statvfs(&d) {
-                        s.total = f.f_blocks * f.f_frsize;
-                        s.used = s.total.saturating_sub(f.f_bavail * f.f_frsize);
-                    }
+                    (s.total, s.used) = space(&d);
                 }
                 Err(e) => s.error = e.to_string(),
             }

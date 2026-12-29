@@ -528,6 +528,94 @@ impl Root {
     }
 }
 
+/// Moving to another disk: a complete copy, after which the original may be deleted.
+impl Root {
+    /// Copies everything in this root into another, empty one, with owners, permissions and times. Links are copied
+    /// as links and never followed. Names do not have to be UTF-8. Pipes, sockets and devices are left out, and so
+    /// are unfinished writes. When it returns, the copy is on the disk. Returns bytes and number of entries.
+    pub fn copy_to(&self, to: &Root, cancel: &dyn Cancel, on: &mut dyn FnMut(u64)) -> io::Result<(u64, u64)> {
+        let target = to.dir("/")?;
+        let mut sum = (0, 0);
+        copy_dir(&self.dir("/")?, &target, cancel, on, &mut sum, 0)?;
+        rfs::syncfs(&target)?;
+        Ok(sum)
+    }
+}
+fn copy_dir(
+    from: &OwnedFd,
+    to: &OwnedFd,
+    cancel: &dyn Cancel,
+    on: &mut dyn FnMut(u64),
+    sum: &mut (u64, u64),
+    depth: usize,
+) -> io::Result<()> {
+    use std::io::{Read, Write};
+    if depth > 512 {
+        return Err(invalid("folders are nested too deeply"));
+    }
+    let open = OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    for e in rfs::Dir::read_from(from)? {
+        check(cancel)?;
+        let e = e?;
+        let name = e.file_name();
+        let b = name.to_bytes();
+        if b == b"." || b == b".." || b.starts_with(TMP_PREFIX.as_bytes()) {
+            continue;
+        }
+        let st = rfs::statat(from, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let (u, g) = (Some(Uid::from_raw(st.st_uid)), Some(Gid::from_raw(st.st_gid)));
+        let mode = Mode::from_raw_mode(st.st_mode & 0o7777);
+        let time = rfs::Timespec { tv_sec: st.st_mtime as _, tv_nsec: st.st_mtime_nsec as _ };
+        let times = rfs::Timestamps { last_access: time, last_modification: time };
+        match FileType::from_raw_mode(st.st_mode) {
+            FileType::Directory => {
+                let src = rfs::openat(from, name, open | OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
+                rfs::mkdirat(to, name, Mode::from_raw_mode(0o700))?;
+                let dst = rfs::openat(to, name, open | OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
+                copy_dir(&src, &dst, cancel, on, sum, depth + 1)?;
+                rfs::fchown(&dst, u, g)?;
+                rfs::fchmod(&dst, mode)?;
+                rfs::futimens(&dst, &times)?;
+            }
+            FileType::RegularFile => {
+                // A pipe that took the place of the file must not block.
+                let how = open | OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY;
+                let mut src = File::from(rfs::openat(from, name, how, Mode::empty())?);
+                if !src.metadata()?.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ResourceBusy,
+                        "a file changed while it was copied",
+                    ));
+                }
+                let new = open | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
+                let mut dst = File::from(rfs::openat(to, name, new, Mode::from_raw_mode(0o600))?);
+                let mut buf = vec![0; 256 * 1024];
+                loop {
+                    check(cancel)?;
+                    let n = src.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    dst.write_all(&buf[..n])?;
+                    sum.0 += n as u64;
+                    on(n as u64);
+                }
+                rfs::fchown(&dst, u, g)?;
+                rfs::fchmod(&dst, mode)?;
+                rfs::futimens(&dst, &times)?;
+            }
+            FileType::Symlink => {
+                let target = rfs::readlinkat(from, name, Vec::new())?;
+                rfs::symlinkat(&*target, to, name)?;
+                rfs::chownat(to, name, u, g, AtFlags::SYMLINK_NOFOLLOW)?;
+            }
+            _ => continue,
+        }
+        sum.1 += 1;
+    }
+    Ok(())
+}
+
 /// A file being written. Dropping it without committing removes the temporary file.
 pub struct Pending {
     file: Option<File>,
@@ -611,6 +699,43 @@ mod tests {
         r.write("real", b"ok").unwrap();
         symlink("real", root.join("inside")).unwrap();
         assert_eq!(r.read_limited("inside", 9).unwrap(), b"ok");
+    }
+    #[test]
+    fn a_copy_for_another_disk_is_complete() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (t, r) = setup();
+        let (a, b) = (t.path().join("root"), t.path().join("other"));
+        std::fs::create_dir(&b).unwrap();
+        r.mkdirs("world/empty").unwrap();
+        r.write("world/data", &vec![7; 600_000]).unwrap();
+        r.write("run.sh", b"#!/bin/sh").unwrap();
+        r.chmod("run.sh", 0o755).unwrap();
+        let odd = std::ffi::OsStr::from_bytes(b"caf\xe9\\x");
+        std::fs::write(a.join(odd), "old name").unwrap();
+        symlink(t.path().join("secret"), a.join("out")).unwrap();
+        rustix::fs::mknodat(CWD, a.join("pipe"), FileType::Fifo, Mode::from_raw_mode(0o644), 0).unwrap();
+        std::fs::File::open(a.join("run.sh"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+            .unwrap();
+        std::fs::set_permissions(a.join("world"), std::fs::Permissions::from_mode(0o750)).unwrap();
+        let to = Root::open(&b, r.uid(), r.gid()).unwrap();
+        let mut n = 0;
+        let sum = r.copy_to(&to, &(), &mut |k| n += k).unwrap();
+        assert_eq!(sum, (600_017, 6));
+        assert_eq!(n, sum.0);
+        assert_eq!(std::fs::read(b.join("world/data")).unwrap(), vec![7; 600_000]);
+        assert_eq!(std::fs::read(b.join(odd)).unwrap(), b"old name");
+        assert_eq!(std::fs::read_link(b.join("out")).unwrap(), t.path().join("secret"));
+        let m = std::fs::metadata(b.join("run.sh")).unwrap();
+        assert_eq!((m.mode() & 0o777, m.mtime()), (0o755, 1_000_000));
+        assert_eq!(std::fs::metadata(b.join("world")).unwrap().mode() & 0o777, 0o750);
+        assert!(b.join("world/empty").is_dir() && !b.join("pipe").exists());
+        // Into something that is not empty, or cancelled: an error, not a mixture.
+        assert!(r.copy_to(&to, &(), &mut |_| {}).is_err());
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        assert!(r.copy_to(&to, &stop, &mut |_| {}).is_err());
     }
     #[test]
     fn removing_a_tree_does_not_follow_links() {

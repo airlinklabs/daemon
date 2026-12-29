@@ -160,10 +160,12 @@ async fn session(app: &Arc<App>) -> anyhow::Result<()> {
                     c.supported_majors
                 );
                 let signature = identity::answer(&app.key, &c.nonce, &c.panel_id, &app.cfg.panel.node_id);
-                let capabilities =
-                    ["files", "sftp", "backup", "transfer", "firewall", "scan", "git", "sleep", "kvm"]
-                        .map(String::from)
-                        .to_vec();
+                let capabilities = [
+                    "files", "sftp", "backup", "transfer", "firewall", "scan", "git", "sleep", "kvm",
+                    "storage",
+                ]
+                .map(String::from)
+                .to_vec();
                 ws.send(bin(&Envelope {
                     id: 0,
                     reply_to: 0,
@@ -372,7 +374,7 @@ fn request_update(cfg: &crate::config::Config, version: &str) -> anyhow::Result<
     )?;
     Ok(std::fs::rename(f.with_extension("tmp"), f)?)
 }
-async fn report(app: &Arc<App>) {
+pub async fn report(app: &Arc<App>) {
     let servers = app
         .servers()
         .iter()
@@ -380,6 +382,7 @@ async fn report(app: &Arc<App>) {
             server_id: s.id.clone(),
             generation: s.spec().generation,
             state: s.state().into(),
+            storage: s.spec().storage.clone(),
         })
         .collect();
     let saved = app.store.jobs().unwrap_or_default();
