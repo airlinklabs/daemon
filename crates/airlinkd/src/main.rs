@@ -23,6 +23,7 @@ mod stats;
 mod storage;
 mod store;
 mod transfer;
+mod tunnel;
 mod vm;
 
 use anyhow::{Context, bail};
@@ -97,6 +98,8 @@ async fn run(path: &Path) -> anyhow::Result<()> {
     jobs::recover(&app);
     tracing::info!(version = crate::version(), servers = app.servers().len(), "airlinkd is starting");
     net::apply(&app).await;
+    // Before any server starts, so none of them ever uses the wrong way out.
+    tunnel::load(&app).await;
     for s in app.servers() {
         let app = app.clone();
         let d = desired.get(&s.id).copied().unwrap_or(false);

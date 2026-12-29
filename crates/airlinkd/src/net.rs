@@ -112,6 +112,11 @@ fn owns_table() -> bool {
     .is_some()
 }
 pub async fn apply(app: &Arc<App>) {
+    servers(app).await;
+    // Ports of servers that arrive through the tunnel.
+    crate::tunnel::refresh(app).await;
+}
+async fn servers(app: &Arc<App>) {
     if app.cfg.network.firewall && !owns_table() {
         app.warn(
             "firewall",

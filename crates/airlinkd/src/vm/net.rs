@@ -16,13 +16,13 @@ use std::time::Duration;
 const RULE_MAIN: &str = "7700";
 const RULE_TUNNEL: &str = "7701";
 
-async fn ip(args: &[&str]) -> anyhow::Result<String> {
+pub async fn ip(args: &[&str]) -> anyhow::Result<String> {
     exec("ip", args, None, 15).await
 }
 fn family(a: &str) -> &'static str {
     if a.contains(':') { "-6" } else { "-4" }
 }
-fn sysctl(path: &str, v: &str) {
+pub fn sysctl(path: &str, v: &str) {
     let p = format!("/proc/sys/net/{path}");
     if std::fs::read_to_string(&p).is_ok_and(|o| o.trim() == v) {
         return;
@@ -31,11 +31,11 @@ fn sysctl(path: &str, v: &str) {
         tracing::debug!("{p}: {e}");
     }
 }
-fn tunnel_name(n: u32) -> String {
+pub fn tunnel_name(n: u32) -> String {
     format!("wgal{n}")
 }
 /// Reports are for people, but come from the panel. Only plain addresses get into rules and commands.
-fn net(c: &str) -> Option<ipnet::IpNet> {
+pub fn net(c: &str) -> Option<ipnet::IpNet> {
     c.parse::<ipnet::IpNet>().ok().or_else(|| c.parse::<IpAddr>().ok().map(Into::into)).map(|n| n.trunc())
 }
 
@@ -104,7 +104,43 @@ pub fn ruleset(host: &VmHost, all: &[VmSpec]) -> String {
             let _ = writeln!(s, "    ip saddr {c} oifname != \"al*\" masquerade");
         }
     }
-    s += "  }\n}\n";
+    s += "  }\n";
+    s += &guard(host);
+    s += "}\n";
+    s
+}
+/// Keeps machines away from the line of this node. These chains only take traffic away and look at every packet, so
+/// nothing that another chain allows, no missing route and no old connection leads around them.
+fn guard(host: &VmHost) -> String {
+    let mut s = String::from(
+        "  chain guard {\n    type filter hook forward priority -6; policy accept;\n    oifname \"wgal*\" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu\n",
+    );
+    let mut ways = vec![crate::tunnel::UP.to_owned()];
+    for n in host.networks.iter().filter(|n| n.tunnel > 0) {
+        let d = tunnel_name(n.tunnel);
+        if let Some(c) = net(&n.cidr) {
+            let k = if matches!(c, ipnet::IpNet::V4(_)) { "ip" } else { "ip6" };
+            let _ = writeln!(
+                s,
+                "    iifname \"alv*\" {k} saddr {c} oifname != \"alv*\" oifname != \"{d}\" reject with icmpx type admin-prohibited"
+            );
+        }
+        if !ways.contains(&d) {
+            ways.push(d);
+        }
+    }
+    if host.only_tunnel {
+        s += "    iifname \"alv*\" oifname \"alv*\" accept\n";
+        for d in &ways {
+            let _ = writeln!(s, "    iifname \"alv*\" oifname \"{d}\" accept");
+            let _ = writeln!(s, "    iifname \"{d}\" oifname \"alv*\" accept");
+        }
+        s += "    iifname \"alv*\" reject with icmpx type admin-prohibited\n    oifname \"alv*\" drop\n  }\n";
+        // Programs on the node, such as a name server or a proxy, would ask the internet over its own line.
+        s += "  chain guard_node {\n    type filter hook input priority -6; policy accept;\n    iifname != \"alv*\" accept\n    ct state established,related accept\n    meta l4proto { icmp, icmpv6 } accept\n    drop\n  }\n";
+    } else {
+        s += "  }\n";
+    }
     s
 }
 fn chain(s: &mut String, v: &VmSpec, direction: &str) {
@@ -199,6 +235,7 @@ pub async fn apply(app: &Arc<App>) {
             let _ = ip(&["link", "del", &d]).await;
         }
         clear_rules().await;
+        crate::tunnel::refresh(app).await;
         let _ = exec("nft", &["-f", "-"], Some(b"table inet airlink_vm\ndelete table inet airlink_vm\n"), 20)
             .await;
         return;
@@ -211,7 +248,7 @@ pub async fn apply(app: &Arc<App>) {
         }
     }
     for t in &h.tunnels {
-        let r = tunnel(t).await;
+        let r = tunnel(&tunnel_name(t.number), t).await;
         if r.as_ref().is_err_and(|e| e.to_string().starts_with("wireguard_missing")) {
             get_wireguard(app);
         }
@@ -230,6 +267,8 @@ pub async fn apply(app: &Arc<App>) {
         limit(app, v).await;
     }
     rules(app).await;
+    // Private networks of machines follow the tunnel of the node.
+    crate::tunnel::refresh(app).await;
 }
 fn forwarding() {
     sysctl("ipv4/ip_forward", "1");
@@ -243,8 +282,12 @@ fn forwarding() {
     }
     sysctl("ipv6/conf/all/forwarding", "1");
 }
-/// Docker drops forwarded traffic it does not know. Our own table decides about these devices.
+/// Docker drops forwarded traffic it does not know. Our own tables decide about these devices.
 pub async fn keep(app: &Arc<App>) {
+    app.vms.problem(pass(&["alv+", "wgal+"]).await, "forwarding");
+}
+/// Returns what went wrong.
+pub async fn pass(devices: &[&str]) -> Option<String> {
     let mut bad = None;
     for (cmd, wanted) in [("iptables", true), ("ip6tables", false)] {
         if !found(cmd) {
@@ -252,7 +295,7 @@ pub async fn keep(app: &Arc<App>) {
         }
         let docker = exec(cmd, &["-w", "5", "-n", "-L", "DOCKER-USER"], None, 15).await.is_ok();
         let chain = if docker { "DOCKER-USER" } else { "FORWARD" };
-        for d in ["alv+", "wgal+"] {
+        for d in devices {
             for way in ["-i", "-o"] {
                 let rule = [way, d, "-j", "ACCEPT"];
                 let args = |op: &'static str| [&["-w", "5", op, chain][..], &rule[..]].concat();
@@ -265,7 +308,7 @@ pub async fn keep(app: &Arc<App>) {
             }
         }
     }
-    app.vms.problem(bad, "forwarding");
+    bad
 }
 pub fn wg_config(t: &VmTunnel) -> String {
     // Line breaks in a value would start a new setting.
@@ -318,34 +361,47 @@ fn get_wireguard(app: &Arc<App>) {
         }
     });
 }
-async fn tunnel(t: &VmTunnel) -> anyhow::Result<()> {
-    let d = tunnel_name(t.number);
+/// An address with its network. Without one it stands alone.
+pub fn whole(a: &str) -> Option<ipnet::IpNet> {
+    a.parse().ok().or_else(|| a.parse::<IpAddr>().ok().map(Into::into))
+}
+pub async fn tunnel(d: &str, t: &VmTunnel) -> anyhow::Result<()> {
     anyhow::ensure!(found("wg"), "wireguard_missing: the node is installing WireGuard now");
-    if !std::path::Path::new("/sys/class/net").join(&d).exists()
-        && let Err(e) = ip(&["link", "add", &d, "type", "wireguard"]).await
+    if !std::path::Path::new("/sys/class/net").join(d).exists()
+        && let Err(e) = ip(&["link", "add", d, "type", "wireguard"]).await
     {
         // Kernels without the module can use the program instead.
         anyhow::ensure!(
             found("wireguard-go"),
             "wireguard_missing: the node is installing WireGuard now ({e})"
         );
-        outside("wireguard-go", &[&d], 20).await?;
+        outside("wireguard-go", &[d], 20).await?;
     }
     // `syncconf` leaves connections alone that did not change.
-    exec("wg", &["syncconf", &d, "/dev/stdin"], Some(wg_config(t).as_bytes()), 20).await?;
-    ip(&["link", "set", &d, "mtu", &t.mtu.clamp(1280, 9000).to_string(), "up"]).await?;
+    exec("wg", &["syncconf", d, "/dev/stdin"], Some(wg_config(t).as_bytes()), 20).await?;
+    ip(&["link", "set", d, "mtu", &t.mtu.clamp(1280, 9000).to_string(), "up"]).await?;
     // Packets of the whole internet arrive here while the way back may look different to the kernel.
     sysctl(&format!("ipv4/conf/{d}/rp_filter"), "2");
+    let own: Vec<_> = t.addresses.iter().filter_map(|a| whole(a)).collect();
+    // An address that now belongs to a machine must not stay here, or the node would answer in its place.
+    for f in ["-4", "-6"] {
+        let text = ip(&[f, "-o", "addr", "show", "dev", d, "scope", "global"]).await.unwrap_or_default();
+        for old in text.lines().filter_map(|l| l.split_whitespace().nth(3)) {
+            if whole(old).is_some_and(|o| !own.contains(&o)) {
+                let _ = ip(&[f, "addr", "del", old, "dev", d]).await;
+            }
+        }
+    }
     // One broken address must not take the others with it.
     let mut bad = None;
-    for a in t.addresses.iter().filter_map(|a| a.parse::<ipnet::IpNet>().ok()) {
-        if let Err(e) = ip(&["addr", "replace", &a.to_string(), "dev", &d]).await {
+    for a in &own {
+        if let Err(e) = ip(&["addr", "replace", &a.to_string(), "dev", d]).await {
             bad = Some(anyhow::anyhow!("{a}: {e}"));
         }
     }
     for r in &t.routes {
         if let Some(n) = net(r)
-            && let Err(e) = ip(&[family(r), "route", "replace", &n.to_string(), "dev", &d]).await
+            && let Err(e) = ip(&[family(r), "route", "replace", &n.to_string(), "dev", d]).await
         {
             bad = Some(anyhow::anyhow!("{n}: {e}"));
         }
@@ -510,6 +566,26 @@ mod tests {
         let mut v = vm();
         v.addresses.pop();
         assert!(ruleset(&VmHost::default(), &[v]).contains("meta nfproto ipv6 drop"));
+    }
+    #[test]
+    fn machines_can_be_kept_off_the_line_of_the_node() {
+        let mut h = VmHost {
+            networks: vec![
+                VmNetwork { number: 1, nat: true, cidr: "10.99.0.0/22".into(), tunnel: 0 },
+                VmNetwork { number: 2, nat: true, cidr: "10.98.0.0/24".into(), tunnel: 4 },
+            ],
+            ..Default::default()
+        };
+        let s = ruleset(&h, &[vm()]);
+        // A network with a tunnel never falls back. Others are free until the switch is on.
+        assert!(s.contains("ip saddr 10.98.0.0/24 oifname != \"alv*\" oifname != \"wgal4\" reject"));
+        assert!(!s.contains("guard_node") && !s.contains("oifname \"alv*\" drop"));
+        h.only_tunnel = true;
+        let s = ruleset(&h, &[vm()]);
+        let g = &s[s.find("chain guard {").unwrap()..];
+        assert!(g.contains("iifname \"alv*\" oifname \"wgal4\" accept"));
+        assert!(g.contains("iifname \"alv*\" reject") && g.contains("oifname \"alv*\" drop"));
+        assert!(g.contains("chain guard_node"));
     }
     #[test]
     fn settings_cannot_be_smuggled_into_a_tunnel() {

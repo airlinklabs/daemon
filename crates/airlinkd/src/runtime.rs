@@ -8,6 +8,7 @@ use futures_util::{Stream, StreamExt};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncWrite;
 
 pub type Output = Pin<Box<dyn Stream<Item = Vec<u8>> + Send>>;
@@ -20,6 +21,8 @@ pub struct Runtime {
     slots: u32,
     ipv6: bool,
     dns: Vec<String>,
+    /// The servers use the tunnel of the node.
+    pub tunneled: AtomicBool,
 }
 #[derive(Debug, Clone)]
 pub struct Net {
@@ -75,7 +78,16 @@ impl Runtime {
             slots: 1 << (29 - net.prefix_len() as u32),
             ipv6: cfg.network.ipv6,
             dns: cfg.docker.dns.clone(),
+            tunneled: AtomicBool::new(false),
         })
+    }
+    /// Docker asks the name servers of the node itself, over the line of the node. It asks named ones from inside
+    /// the network of the container, so those questions take the tunnel as well.
+    fn dns(&self) -> Option<Vec<String>> {
+        if !self.dns.is_empty() {
+            return Some(self.dns.clone());
+        }
+        self.tunneled.load(Ordering::Relaxed).then(|| vec!["1.1.1.1".into(), "9.9.9.9".into()])
     }
     pub fn slots(&self) -> u32 {
         self.slots
@@ -257,7 +269,7 @@ impl Runtime {
                         ("max-file".into(), "1".into()),
                     ])),
                 }),
-                dns: (!self.dns.is_empty()).then(|| self.dns.clone()),
+                dns: self.dns(),
                 restart_policy: Some(RestartPolicy {
                     name: Some(RestartPolicyNameEnum::NO),
                     maximum_retry_count: None,

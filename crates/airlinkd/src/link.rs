@@ -163,6 +163,7 @@ async fn session(app: &Arc<App>) -> anyhow::Result<()> {
                 let capabilities = [
                     "files", "sftp", "backup", "transfer", "firewall", "scan", "git", "sleep", "kvm",
                     "storage",
+                    "tunnel",
                 ]
                 .map(String::from)
                 .to_vec();
@@ -315,6 +316,17 @@ async fn handle(app: &Arc<App>, e: Envelope) {
                 }
             });
         }
+        Body::SyncTunnel(t) => {
+            let saved = crate::tunnel::accept(app, t);
+            let app = app.clone();
+            tokio::spawn(async move {
+                let r = match saved {
+                    Ok(()) => crate::tunnel::apply(&app).await,
+                    Err(e) => Err(e),
+                };
+                reply(&app, ack::<Option<String>>(r.map(|()| None)));
+            });
+        }
         Body::StartJob(j) => {
             crate::jobs::start(app, j);
             reply(app, ack(Ok(None)));
@@ -342,6 +354,7 @@ async fn handle(app: &Arc<App>, e: Envelope) {
                     Body::VmPower(p) => crate::vm::power(&app, &p.vm_id, &p.action).await.map(|()| None),
                     Body::VmCheck(_) => Ok(Some(crate::vm::host::check(&app).await.to_string())),
                     Body::VmReach(r) => crate::vm::peer::reach(&r.peer.unwrap_or_default()).await.map(Some),
+                    Body::TunnelCheck(_) => Ok(Some(crate::tunnel::state(&app).await.to_string())),
                     Body::VmLog(l) => crate::vm::log(&app, &l.vm_id).map(Some),
                     Body::UpdateDaemon(u) => request_update(&app.cfg, &u.version).map(|()| None),
                     Body::OpenTunnel(t) => {

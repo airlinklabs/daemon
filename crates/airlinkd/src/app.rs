@@ -37,6 +37,7 @@ pub struct App {
     pub modules: crate::ext::Modules,
     pub node: Mutex<NodeInfo>,
     pub vms: crate::vm::Vms,
+    pub tunnel: crate::tunnel::Tunnel,
 }
 pub fn now() -> i64 {
     crate::console::now_ms() / 1000
@@ -74,6 +75,7 @@ impl App {
             modules: crate::ext::Modules::default(),
             node: Mutex::default(),
             vms: crate::vm::Vms::default(),
+            tunnel: crate::tunnel::Tunnel::default(),
             store,
             cfg,
             key,
