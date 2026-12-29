@@ -217,6 +217,9 @@ impl Store {
     pub fn get(&self, key: &str) -> R<Option<Vec<u8>>> {
         self.c().query_row("select value from kv where key = ?1", [key], |r| r.get(0)).optional()
     }
+    pub fn unset(&self, key: &str) -> R<()> {
+        self.c().execute("delete from kv where key = ?1", [key]).map(drop)
+    }
     pub fn set(&self, key: &str, v: &[u8]) -> R<()> {
         self.c().execute("insert or replace into kv values (?1, ?2)", params![key, v]).map(drop)
     }

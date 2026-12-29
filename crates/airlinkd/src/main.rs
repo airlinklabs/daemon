@@ -22,6 +22,7 @@ mod sleep;
 mod stats;
 mod storage;
 mod store;
+mod traffic;
 mod transfer;
 mod tunnel;
 mod vm;

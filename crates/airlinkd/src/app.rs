@@ -38,6 +38,7 @@ pub struct App {
     pub node: Mutex<NodeInfo>,
     pub vms: crate::vm::Vms,
     pub tunnel: crate::tunnel::Tunnel,
+    pub traffic: crate::traffic::Meter,
 }
 pub fn now() -> i64 {
     crate::console::now_ms() / 1000
@@ -76,6 +77,7 @@ impl App {
             node: Mutex::default(),
             vms: crate::vm::Vms::default(),
             tunnel: crate::tunnel::Tunnel::default(),
+            traffic: Default::default(),
             store,
             cfg,
             key,
@@ -223,6 +225,7 @@ impl App {
             s.kill(self).await?;
             self.rt.remove(&s.container()).await?;
             self.rt.remove_network(&s.net).await;
+            crate::traffic::forget(self, id);
             self.servers.write().unwrap_or_else(|e| e.into_inner()).remove(id);
             crate::net::apply(self).await;
         }

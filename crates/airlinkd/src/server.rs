@@ -355,6 +355,7 @@ impl Server {
         self.check_abort()?;
         app.rt.remove(&name).await?;
         app.rt.ensure_network(&self.net, &self.id).await?;
+        crate::traffic::count(app, &self.id, &self.net.bridge);
         self.bandwidth(app).await;
         let passwd = self.dir.join("passwd");
         std::fs::write(

@@ -94,7 +94,12 @@ pub fn ruleset(host: &VmHost, all: &[VmSpec]) -> String {
             }
         }
     }
-    s += "  chain forward {\n    type filter hook forward priority -5; policy accept;\n    iifname != \"alv*\" oifname \"alv*\" ct state established,related accept\n";
+    s += "  chain forward {\n    type filter hook forward priority -5; policy accept;\n";
+    // Before everything else, so open connections end as well.
+    for d in all.iter().filter(|v| v.network_off).map(dev) {
+        let _ = writeln!(s, "    iifname \"{d}\" drop\n    oifname \"{d}\" drop");
+    }
+    s += "    iifname != \"alv*\" oifname \"alv*\" ct state established,related accept\n";
     s += &fwd;
     s += "  }\n  chain prerouting {\n    type nat hook prerouting priority dstnat; policy accept;\n";
     s += &dnat;
@@ -207,13 +212,15 @@ pub async fn up(app: &Arc<App>, v: &VmSpec) -> anyhow::Result<()> {
         ip(&[f, "route", "replace", &host, "dev", &d]).await?;
     }
     limit(app, v).await;
+    crate::traffic::count(app, &v.id, &d);
     Ok(())
 }
 async fn limit(app: &App, v: &VmSpec) {
     let r = crate::net::bandwidth(&dev(v), v.network_bps).await;
     app.vms.problem(r.err(), &format!("bandwidth {}", v.name));
 }
-pub async fn down(v: &VmSpec) {
+pub async fn down(app: &App, v: &VmSpec) {
+    crate::traffic::finish(app, &v.id, &dev(v));
     let _ = ip(&["link", "del", &dev(v)]).await;
 }
 
@@ -555,6 +562,14 @@ mod tests {
         let part = &s[s.find("chain alv7_in").unwrap()..s.find("chain alv7_rules").unwrap()];
         assert!(part.contains("tcp dport 22 goto alv7_rules") && part.contains("\n    drop\n"));
         assert!(!part.contains("65535"));
+    }
+    #[test]
+    fn a_machine_without_traffic_left_is_cut_off_first() {
+        let s = ruleset(&VmHost::default(), &[VmSpec { network_off: true, ..vm() }]);
+        let part = &s[s.find("chain forward").unwrap()..];
+        assert!(part.find("oifname \"alv7\" drop").unwrap() < part.find("ct state established").unwrap());
+        assert!(part.contains("iifname \"alv7\" drop"));
+        assert!(!ruleset(&VmHost::default(), &[vm()]).contains("\"alv7\" drop"));
     }
     #[test]
     fn foreign_senders_and_broken_rules_never_pass() {

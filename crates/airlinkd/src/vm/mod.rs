@@ -39,6 +39,9 @@ struct Run {
     error: String,
     cpu: Option<(f64, Instant)>,
     percent: f64,
+    /// Sums of the traffic at the last look, and how much that was per second.
+    traffic: Option<(u64, u64)>,
+    rate: (u64, u64),
 }
 /// Ids end up in file names, so nothing but the canonical form is accepted.
 pub fn uuid(id: &str) -> anyhow::Result<&str> {
@@ -210,6 +213,7 @@ pub async fn settle(app: &Arc<App>, old: Vec<VmSpec>) {
             app.vms.run.lock().unwrap_or_else(|e| e.into_inner()).remove(&v.id);
             app.vms.qmp.lock().unwrap_or_else(|e| e.into_inner()).remove(&v.id);
             app.vms.ttys.lock().unwrap_or_else(|e| e.into_inner()).remove(&v.id);
+            crate::traffic::forget(app, &v.id);
         }
     }
     // The answer comes when everything is active, so a saved firewall is really in place.
@@ -259,7 +263,14 @@ async fn look(app: &Arc<App>, v: &VmSpec) {
     }
     if alive(r.pid, &v.id) {
         let cpu = qemu::cpu_seconds(r.pid);
+        let sum = crate::traffic::count(app, &v.id, &dev(v));
         app.vms.edit(&v.id, |r| {
+            if let (Some(old), Some((_, at))) = (r.traffic, r.cpu) {
+                let d = at.elapsed().as_secs_f64().max(0.1);
+                let per = |a: u64, b: u64| (a.saturating_sub(b) as f64 / d) as u64;
+                r.rate = (per(sum.0, old.0), per(sum.1, old.1));
+            }
+            r.traffic = Some(sum);
             if let (Some((old, at)), Some(now)) = (r.cpu, cpu) {
                 r.percent = ((now - old) / at.elapsed().as_secs_f64().max(0.1) * 100.0).max(0.0);
             }
@@ -280,7 +291,7 @@ async fn look(app: &Arc<App>, v: &VmSpec) {
         want(app, &v.id, false);
         app.vms.edit(&v.id, |r| *r = Run { error: std::mem::take(&mut r.error), ..Default::default() });
         let _l = app.vms.net.lock().await;
-        net::down(v).await;
+        net::down(app, v).await;
         net::rules(app).await;
     }
 }
@@ -318,7 +329,7 @@ async fn start(app: &Arc<App>, v: &VmSpec) -> anyhow::Result<()> {
         Err(e) => {
             app.vms.edit(&v.id, |r| *r = Run { error: format!("{e:#}"), ..Default::default() });
             let _l = app.vms.net.lock().await;
-            net::down(v).await;
+            net::down(app, v).await;
             net::rules(app).await;
             Err(e)
         }
@@ -428,15 +439,9 @@ pub async fn report(app: &Arc<App>) {
         };
         if r.pid > 0 {
             (s.memory, s.uptime_seconds) = qemu::memory_and_age(r.pid);
-            // What the machine receives is what the device on our side sends.
-            let n = |f: &str| {
-                std::fs::read_to_string(format!("/sys/class/net/{}/statistics/{f}", dev(&v)))
-                    .ok()
-                    .and_then(|t| t.trim().parse().ok())
-                    .unwrap_or(0)
-            };
-            (s.net_rx, s.net_tx) = (n("tx_bytes"), n("rx_bytes"));
+            (s.net_rx, s.net_tx) = r.rate;
         }
+        (s.total_rx, s.total_tx) = crate::traffic::count(app, &v.id, &dev(&v));
         vms.push(s);
     }
     let pools = app

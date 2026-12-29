@@ -18,6 +18,10 @@ const PRIVATE4: &str =
 pub fn ruleset(servers: &[Rules<'_>], allow_nets: &[String], host_ports: &[u16]) -> String {
     let mut s = String::from("table inet airlink\ndelete table inet airlink\ntable inet airlink {\n");
     let mut jumps = String::new();
+    let off = |r: &&Rules<'_>| r.spec.limits.as_ref().is_some_and(|l| l.network_off);
+    for r in servers.iter().filter(off) {
+        let _ = writeln!(jumps, "    iifname \"{0}\" drop\n    oifname \"{0}\" drop", r.bridge);
+    }
     for r in servers.iter().filter(|r| !r.spec.firewall.is_empty()) {
         let _ = writeln!(s, "  chain {} {{", r.bridge);
         for f in &r.spec.firewall {
@@ -56,15 +60,17 @@ pub fn ruleset(servers: &[Rules<'_>], allow_nets: &[String], host_ports: &[u16])
     }
     // Up to Docker 28, containers reach published ports through a program on the host instead of a redirect. Such
     // traffic never passes the forward chain with its real sender, so the rules of the servers apply here too.
-    s += "  chain input {\n    type filter hook input priority -10; policy accept;\n    iifname \"lo\" accept\n    ct state established,related accept\n";
+    s += "  chain input {\n    type filter hook input priority -10; policy accept;\n    iifname \"lo\" accept\n";
+    for r in servers.iter().filter(off) {
+        for p in &r.spec.ports {
+            let Some(to) = published(p) else { continue };
+            let _ = writeln!(s, "    {to} drop");
+        }
+    }
+    s += "    ct state established,related accept\n";
     for r in servers {
         for p in &r.spec.ports {
-            let to = match p.ip.parse::<std::net::IpAddr>() {
-                Ok(ip) if ip.is_unspecified() => String::new(),
-                Ok(ip) => format!("{} daddr {ip} ", if ip.is_ipv4() { "ip" } else { "ip6" }),
-                Err(_) => continue,
-            };
-            let to = format!("{to}{} dport {}", if p.protocol == "udp" { "udp" } else { "tcp" }, p.port);
+            let Some(to) = published(p) else { continue };
             if !r.spec.firewall.is_empty() {
                 let _ = writeln!(s, "    {to} jump {}", r.bridge);
             }
@@ -96,6 +102,14 @@ pub fn ruleset(servers: &[Rules<'_>], allow_nets: &[String], host_ports: &[u16])
         "    ip daddr {{ {PRIVATE4} }} drop\n    ip6 daddr {{ fc00::/7, fe80::/10 }} drop\n  }}\n}}"
     );
     s
+}
+/// Matches what is sent to a port of a server at this machine.
+fn published(p: &airlink_proto::Port) -> Option<String> {
+    let to = match p.ip.parse::<std::net::IpAddr>().ok()? {
+        ip if ip.is_unspecified() => String::new(),
+        ip => format!("{} daddr {ip} ", if ip.is_ipv4() { "ip" } else { "ip6" }),
+    };
+    Some(format!("{to}{} dport {}", if p.protocol == "udp" { "udp" } else { "tcp" }, p.port))
 }
 /// The rules live in one table, so only one daemon on a machine may write it. The lock ends with the process.
 fn owns_table() -> bool {
@@ -182,11 +196,15 @@ pub async fn bandwidth(bridge: &str, bits: u64) -> Result<(), String> {
     )
     .await?;
     let _ = run("tc", &["qdisc", "add", "dev", bridge, "handle", "ffff:", "ingress"], None).await;
+    // This way nothing can wait in a queue, what is too fast is dropped. With less than a quarter of a second of room
+    // TCP stays far below the limit. The kernel hands over up to 64 KB at once, and the default is to drop those.
+    let room = format!("{}b", (bits / 8 / 4).clamp(128_000, 1 << 30));
     run(
         "tc",
         &[
             "filter", "replace", "dev", bridge, "parent", "ffff:", "protocol", "all", "prio", "1", "u32",
-            "match", "u32", "0", "0", "police", "rate", &rate, "burst", &burst, "drop", "flowid", ":1",
+            "match", "u32", "0", "0", "police", "rate", &rate, "burst", &room, "mtu", "66000", "drop",
+            "flowid", ":1",
         ],
         None,
     )
@@ -270,6 +288,29 @@ mod tests {
         assert!(jump < input.find("iifname \"al*\" ip daddr 192.0.2.1 tcp dport 25565 accept").unwrap());
         assert!(input.contains("    iifname \"al*\" tcp dport 25565 accept"));
         assert!(!t.contains("jump alopen") && !t.contains("x; accept"));
+    }
+    #[test]
+    fn a_server_without_traffic_left_is_cut_off_first() {
+        let spec = ServerSpec {
+            limits: Some(airlink_proto::Limits { network_off: true, ..Default::default() }),
+            ports: vec![airlink_proto::Port {
+                ip: "0.0.0.0".into(),
+                port: 25565,
+                protocol: "tcp".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let on = ServerSpec { ports: spec.ports.clone(), ..Default::default() };
+        let t = ruleset(
+            &[Rules { bridge: "aloff".into(), spec: &spec }, Rules { bridge: "alon".into(), spec: &on }],
+            &[],
+            &[],
+        );
+        let (input, forward) = t.split_at(t.find("chain forward").unwrap());
+        assert!(input.find("tcp dport 25565 drop").unwrap() < input.find("ct state established").unwrap());
+        assert!(forward.find("iifname \"aloff\" drop").unwrap() < forward.find("accept\n").unwrap());
+        assert!(forward.contains("oifname \"aloff\" drop") && !t.contains("\"alon\" drop"));
     }
     #[test]
     fn subnet_avoids_routes() {

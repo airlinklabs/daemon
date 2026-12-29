@@ -2,7 +2,7 @@
 
 use crate::app::{App, now};
 use crate::server::Server;
-use airlink_proto::{MetricsBatch, NodeInfo, ServerEvent, ServerMetrics, envelope::Body};
+use airlink_proto::{MetricsBatch, NodeInfo, ServerEvent, ServerMetrics, Traffic, envelope::Body};
 use serde_json::json;
 use std::fs::read_to_string;
 use std::path::Path;
@@ -164,8 +164,8 @@ pub fn report(app: &App, s: &Server) {
         let p = s.sample.lock().unwrap_or_else(|e| e.into_inner()).clone();
         app.link.send(Body::Metrics(MetricsBatch {
             servers: vec![metrics(s, &p)],
-            node: None,
             at_ms: crate::console::now_ms(),
+            ..Default::default()
         }));
     }
 }
@@ -239,10 +239,18 @@ pub async fn run(app: Arc<App>) {
         }
         if full && app.link.online.load(Ordering::Relaxed) {
             let node = node_info(&app).await;
+            // The network stays when a server stops, so nothing between two reports is lost.
+            let traffic = app
+                .servers()
+                .iter()
+                .map(|s| (s, crate::traffic::count(&app, &s.id, &s.net.bridge)))
+                .map(|(s, (rx, tx))| Traffic { server_id: s.id.clone(), rx, tx })
+                .collect();
             app.link.send(Body::Metrics(MetricsBatch {
                 servers: batch,
                 node: Some(node),
                 at_ms: crate::console::now_ms(),
+                traffic,
             }));
         }
     }

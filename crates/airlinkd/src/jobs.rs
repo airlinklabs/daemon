@@ -496,6 +496,7 @@ pub async fn once(c: &Arc<Ctx>, j: Once<'_>) -> Result<i64, Fail> {
     }
     c.phase("installing");
     app.rt.ensure_network(&s.net, &s.id).await?;
+    crate::traffic::count(app, &s.id, &s.net.bridge);
     let name = format!("airlink-install-{}", s.id);
     app.rt.remove(&name).await?;
     let dir = s.dir.join("install");

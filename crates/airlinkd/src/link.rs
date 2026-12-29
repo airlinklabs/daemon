@@ -162,8 +162,7 @@ async fn session(app: &Arc<App>) -> anyhow::Result<()> {
                 let signature = identity::answer(&app.key, &c.nonce, &c.panel_id, &app.cfg.panel.node_id);
                 let capabilities = [
                     "files", "sftp", "backup", "transfer", "firewall", "scan", "git", "sleep", "kvm",
-                    "storage",
-                    "tunnel",
+                    "storage", "tunnel", "traffic",
                 ]
                 .map(String::from)
                 .to_vec();
