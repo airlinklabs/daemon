@@ -1,52 +1,46 @@
-[package]
-name = "airlinkd"
-version = "2.0.0"
-edition = "2021"
-rust-version = "1.75"
-description = "Airlink daemon - cross-platform Rust node agent"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "3.0.0-beta.1"
+edition = "2024"
 license = "MIT"
-repository = "https://github.com/AirlinkLabs/daemon"
-default-run = "airlinkd"
 
-[[bin]]
-name = "airlinkd"
-path = "src/main.rs"
+[workspace.lints.rust]
+unsafe_code = "forbid"
 
-[dependencies]
-axum = { version = "0.7", features = ["ws", "macros"] }
-tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.5", features = ["compression-gzip"] }
+[workspace.lints.clippy]
+type_complexity = "allow"
+needless_range_loop = "allow"
+manual_checked_ops = "allow"
+
+[workspace.dependencies]
+rustix = { version = "1.1", features = ["fs", "process", "system"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-bollard = "0.17"
-futures-util = "0.3"
-bytes = "1"
-base64 = "0.22"
-hmac = "0.12"
-sha2 = "0.10"
-hex = "0.4"
-rand = "0.8"
-uuid = { version = "1", features = ["v4"] }
-chrono = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-tokio-util = { version = "0.7", features = ["io"] }
-walkdir = "2"
-flate2 = "1"
-tar = "0.4"
-zip = { version = "2", default-features = false, features = ["deflate"] }
-sevenz-rust2 = { version = "0.25", features = ["util"] }
-sysinfo = "0.32"
-dotenvy = "0.15"
-
-[dev-dependencies]
-sevenz-rust2 = { version = "0.25", features = ["util", "compress"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+tempfile = "3"
 
 [profile.release]
-opt-level = 3
 lto = "thin"
-codegen-units = 1
-panic = "abort"
+codegen-units = 4
 strip = true
+panic = "unwind"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Encryption and hashing are unusable without optimization, even in tests.
+[profile.dev.package.rustic_core]
+opt-level = 2
+[profile.dev.package.rustic_cdc]
+opt-level = 2
+[profile.dev.package.aes256ctr_poly1305aes]
+opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 2
+[profile.dev.package.scrypt]
+opt-level = 2
+[profile.dev.package.salsa20]
+opt-level = 2

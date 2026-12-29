@@ -1,0 +1,60 @@
+[package]
+name = "airlinkd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[lints]
+workspace = true
+[dependencies]
+airlink-fs = { path = "../fs" }
+airlink-conf = { path = "../conf" }
+airlink-proto = { path = "../proto" }
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+rustix.workspace = true
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "process", "signal", "sync", "time"] }
+tokio-util = { version = "0.7.20", features = ["io", "codec", "rt"] }
+futures-util = "0.3.34"
+bytes = "1.12.2"
+base64 = "0.23.1"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+toml = "1.2.3"
+tracing = "0.1.45"
+ipnet = "2.12.3"
+anyhow = "1.0.105"
+zip = "9.10.1"
+tar = "0.4.47"
+flate2 = "1.2.0"
+zstd = "0.14.6"
+bzip2 = "0.6.1"
+xz2 = "0.1.7"
+hex = "0.4.3"
+getrandom = "0.4.4"
+subtle = "2.6.1"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "ws", "json", "query", "tokio"] }
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "service"] }
+tower = { version = "0.5.3", features = ["util"] }
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
+bollard = "0.22.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+ed25519-dalek = "3.0.0"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
+russh = { version = "0.67.1", default-features = false, features = ["ring", "flate2", "rsa"] }
+russh-sftp = "4.0.0"
+rustic_core = "0.15.0"
+sevenz-rust2 = { version = "0.30.0", default-features = false, features = ["aes256"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+rustls-pki-types = { version = "1.16", features = ["std"] }
+rustls-native-certs = "0.8.5"
+globset = "0.4.22"
+aho-corasick = "1.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "stream", "json", "http2"] }
+wasmi = "2.0.6"
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+[dev-dependencies]
+tempfile.workspace = true
+wat = "1.264.0"

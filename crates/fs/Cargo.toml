@@ -1,0 +1,12 @@
+[package]
+name = "airlink-fs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[lints]
+workspace = true
+[dependencies]
+rustix.workspace = true
+[dev-dependencies]
+tempfile.workspace = true
+proptest = "1"

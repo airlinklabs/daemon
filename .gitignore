@@ -1,25 +1,4 @@
-# Rust build output
-/target
-**/*.rs.bk
-
-# Runtime data
-/logs
+target/
+.dev/
+proptest-regressions/
 *.log
-/volumes
-/backups
-/storage/systemStats.json
-/storage/systemStats.tmp.json
-/storage/install_logs.json
-/storage/alc/locations.json
-/storage/alc.json
-/storage/alc/files/*
-!/storage/alc/files/.gitignore
-
-# Local configuration
-.env
-.env.*
-!.env.example
-
-# OS noise
-.DS_Store
-Thumbs.db
