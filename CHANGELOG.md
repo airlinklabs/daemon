@@ -10,6 +10,7 @@ This project follows [semantic versioning](https://semver.org). The newest versi
 - **Disks for virtual machines:** the node reports every disk and what it is used for. Free space in LVM, also in thin pools as on Proxmox, can become a storage. It gets a new volume, existing ones stay untouched
 - **Tunnels for nodes:** servers and private machines can use the line of another node or a WireGuard server. Nothing falls back to the line of the node
 - **Machines only through tunnels:** optional, traffic of machines never leaves over the line of the node
+- **Fixed:** a server whose IP address is missing on the node is no longer opened on all addresses. Only nodes that use the line of another one do that
 - **WireGuard installs itself:** the node installs WireGuard as soon as the first tunnel needs it, also on kernels without the module
 
 ## [3.0.0-beta.1]

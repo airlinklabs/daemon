@@ -16,13 +16,19 @@ pub type Input = Pin<Box<dyn AsyncWrite + Send>>;
 
 /// Docker cannot bind an address that this machine does not own. A tunneled node gets its public address from
 /// another machine, so its ports bind on every local address and the tunnel forwards them.
-fn bind_ip(ip: &str) -> String {
+/// On any other node a missing address stays an error, so a server meant for a private one is never open to everybody.
+fn bind_ip(ip: &str, tunneled: bool) -> String {
     match ip.parse::<std::net::IpAddr>() {
         Ok(a)
-            if !a.is_unspecified()
+            if tunneled
+                && !a.is_unspecified()
                 && std::net::TcpListener::bind(std::net::SocketAddr::new(a, 0)).is_err() =>
         {
-            if a.is_ipv6() { "::".into() } else { "0.0.0.0".into() }
+            if a.is_ipv6() {
+                "::".into()
+            } else {
+                "0.0.0.0".into()
+            }
         }
         _ => ip.to_string(),
     }
@@ -215,13 +221,13 @@ impl Runtime {
     pub async fn create(&self, c: Create<'_>) -> anyhow::Result<()> {
         let l = &c.limits;
         let mem = if l.memory_bytes == 0 { None } else { Some(memory_with_overhead(l.memory_bytes) as i64) };
+        let tunneled = self.tunneled.load(Ordering::Relaxed);
         let mut ports: HashMap<String, Option<Vec<PortBinding>>> = HashMap::new();
         for (ip, port, proto) in &c.ports {
-            ports
-                .entry(format!("{port}/{proto}"))
-                .or_default()
-                .get_or_insert_default()
-                .push(PortBinding { host_ip: Some(bind_ip(ip)), host_port: Some(port.to_string()) });
+            ports.entry(format!("{port}/{proto}")).or_default().get_or_insert_default().push(PortBinding {
+                host_ip: Some(bind_ip(ip, tunneled)),
+                host_port: Some(port.to_string()),
+            });
         }
         let caps = if c.install {
             ["AUDIT_WRITE", "MKNOD", "NET_RAW", "NET_BIND_SERVICE", "SETFCAP", "SYS_CHROOT"]
@@ -405,4 +411,19 @@ impl Runtime {
 }
 fn not_found(e: &bollard::errors::Error) -> bool {
     matches!(e, bollard::errors::Error::DockerResponseServerError { status_code: 404, .. })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bind_ip;
+
+    #[test]
+    fn only_a_tunneled_node_listens_everywhere_for_an_address_it_lacks() {
+        // Reserved for documentation, so no machine has it.
+        assert_eq!(bind_ip("203.0.113.9", true), "0.0.0.0");
+        assert_eq!(bind_ip("203.0.113.9", false), "203.0.113.9");
+        for own in ["127.0.0.1", "0.0.0.0"] {
+            assert_eq!(bind_ip(own, true), own);
+        }
+    }
 }
