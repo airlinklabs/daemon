@@ -14,6 +14,20 @@ use tokio::io::AsyncWrite;
 pub type Output = Pin<Box<dyn Stream<Item = Vec<u8>> + Send>>;
 pub type Input = Pin<Box<dyn AsyncWrite + Send>>;
 
+/// Docker cannot bind an address that this machine does not own. A tunneled node gets its public address from
+/// another machine, so its ports bind on every local address and the tunnel forwards them.
+fn bind_ip(ip: &str) -> String {
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(a)
+            if !a.is_unspecified()
+                && std::net::TcpListener::bind(std::net::SocketAddr::new(a, 0)).is_err() =>
+        {
+            if a.is_ipv6() { "::".into() } else { "0.0.0.0".into() }
+        }
+        _ => ip.to_string(),
+    }
+}
+
 pub struct Runtime {
     docker: Docker,
     node: String,
@@ -207,7 +221,7 @@ impl Runtime {
                 .entry(format!("{port}/{proto}"))
                 .or_default()
                 .get_or_insert_default()
-                .push(PortBinding { host_ip: Some(ip.clone()), host_port: Some(port.to_string()) });
+                .push(PortBinding { host_ip: Some(bind_ip(ip)), host_port: Some(port.to_string()) });
         }
         let caps = if c.install {
             ["AUDIT_WRITE", "MKNOD", "NET_RAW", "NET_BIND_SERVICE", "SETFCAP", "SYS_CHROOT"]
