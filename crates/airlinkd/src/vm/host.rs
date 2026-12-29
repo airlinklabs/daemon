@@ -116,13 +116,177 @@ fn parse_mounts(text: &str) -> Vec<(String, String, String)> {
         })
         .collect()
 }
-/// Disks without partitions, filesystem or use. Only these may ever be formatted.
-pub async fn blank() -> Vec<Value> {
+async fn lsblk() -> Value {
     let t =
         exec("lsblk", &["-J", "-b", "-o", "NAME,PATH,SIZE,TYPE,FSTYPE,PTTYPE,MOUNTPOINT,MODEL,RO"], None, 10)
             .await
             .unwrap_or_default();
-    parse_blank(&serde_json::from_str(&t).unwrap_or_default())
+    serde_json::from_str(&t).unwrap_or_default()
+}
+/// Every disk of this machine and what it is used for, so the panel can say why one cannot be chosen.
+fn parse_drives(v: &Value, lvm: &Lvm) -> Vec<Value> {
+    fn walk<'a>(d: &'a Value, out: &mut Vec<&'a Value>) {
+        out.push(d);
+        for c in d["children"].as_array().into_iter().flatten() {
+            walk(c, out);
+        }
+    }
+    v["blockdevices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| {
+            d["type"] == "disk"
+                && d["size"].as_u64().unwrap_or(0) >= 1 << 30
+                && !d["path"].as_str().unwrap_or_default().starts_with("/dev/zram")
+        })
+        .map(|d| {
+            let mut all = vec![];
+            walk(d, &mut all);
+            let mounts: Vec<_> =
+                all.iter().filter_map(|x| x["mountpoint"].as_str()).filter(|m| !m.is_empty()).collect();
+            let groups: std::collections::BTreeSet<_> = lvm
+                .members
+                .iter()
+                .filter(|(p, _)| all.iter().any(|x| x["path"] == p.as_str()))
+                .map(|(_, g)| g)
+                .collect();
+            let used = if mounts.contains(&"/") {
+                "system"
+            } else if all.iter().any(|x| x["fstype"] == "LVM2_member") {
+                "lvm"
+            } else if !mounts.is_empty() {
+                "mounted"
+            } else if parse_blank(&json!({ "blockdevices": [d] })).is_empty() {
+                "data"
+            } else {
+                "empty"
+            };
+            json!({
+                "path": d["path"], "size": d["size"], "model": d["model"].as_str().map(str::trim),
+                "use": used, "groups": groups,
+            })
+        })
+        .collect()
+}
+
+/// Free space managed by LVM. A new volume in it touches nothing that is already there.
+#[derive(Default)]
+struct Lvm {
+    spaces: Vec<Space>,
+    /// Device and its volume group.
+    members: Vec<(String, String)>,
+    volumes: Vec<(String, String)>,
+}
+#[derive(Serialize, Clone, Debug, PartialEq)]
+struct Space {
+    /// `lvm:<group>` or `lvm:<group>/<thin pool>`
+    path: String,
+    size: u64,
+    free: u64,
+    thin: bool,
+}
+async fn lvm() -> Lvm {
+    if !found("lvs") {
+        return Lvm::default();
+    }
+    let ask = async |cmd: &str, columns: &str| {
+        let r =
+            outside(cmd, &["--reportformat", "json", "--units", "b", "--nosuffix", "-o", columns], 20).await;
+        r.inspect_err(|e| tracing::warn!("could not read LVM: {e}"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    };
+    parse_lvm(
+        &ask("vgs", "vg_name,vg_attr,vg_size,vg_free").await,
+        &ask("lvs", "vg_name,lv_name,lv_attr,lv_size,data_percent,pool_lv").await,
+        &ask("pvs", "pv_name,vg_name").await,
+    )
+}
+fn parse_lvm(vgs: &Value, lvs: &Value, pvs: &Value) -> Lvm {
+    fn rows<'a>(v: &'a Value, key: &str) -> Vec<&'a Value> {
+        v["report"][0][key].as_array().into_iter().flatten().collect()
+    }
+    let text = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().trim().to_owned();
+    let size = |v: &Value, k: &str| text(v, k).parse::<u64>().unwrap_or(0);
+    // Something stays free. A thin pool that runs full damages every volume in it.
+    let usable = |free: u64| (free / 100 * 95) >> 22 << 22;
+    let lvs = rows(lvs, "lv");
+    let mut spaces = vec![];
+    for g in rows(vgs, "vg") {
+        let (name, attr) = (text(g, "vg_name"), text(g, "vg_attr"));
+        let flag = |i: usize| attr.as_bytes().get(i).copied().unwrap_or(b'?');
+        // Writable, not exported, no disk missing, and not shared with other machines.
+        if flag(0) != b'w' || flag(2) == b'x' || flag(3) == b'p' || matches!(flag(5), b'c' | b's') {
+            continue;
+        }
+        spaces.push(Space {
+            path: format!("lvm:{name}"),
+            size: size(g, "vg_size"),
+            free: usable(size(g, "vg_free")),
+            thin: false,
+        });
+        for l in lvs.iter().filter(|l| text(l, "vg_name") == name && text(l, "lv_attr").starts_with('t')) {
+            let Ok(percent) = text(l, "data_percent").parse::<f64>() else { continue };
+            let (pool, total) = (text(l, "lv_name"), size(l, "lv_size"));
+            // Volumes count with their whole size, even if they are still empty.
+            let promised: u64 = lvs
+                .iter()
+                .filter(|x| text(x, "vg_name") == name && text(x, "pool_lv") == pool)
+                .map(|x| size(x, "lv_size"))
+                .sum();
+            let used = ((total as f64 * percent / 100.0) as u64).max(promised);
+            spaces.push(Space {
+                path: format!("lvm:{name}/{pool}"),
+                size: total,
+                free: usable(total.saturating_sub(used)),
+                thin: true,
+            });
+        }
+    }
+    spaces.retain(|s| s.free >= 1 << 30);
+    Lvm {
+        spaces,
+        members: rows(pvs, "pv")
+            .into_iter()
+            .map(|p| (text(p, "pv_name"), text(p, "vg_name")))
+            .filter(|p| !p.1.is_empty())
+            .collect(),
+        volumes: lvs.iter().map(|l| (text(l, "vg_name"), text(l, "lv_name"))).collect(),
+    }
+}
+/// Creates a volume in free LVM space, formats it and mounts it for good.
+async fn prepare_volume(space: &str) -> anyhow::Result<Value> {
+    let l = lvm().await;
+    let s =
+        l.spaces.iter().find(|s| s.path == space).ok_or_else(|| {
+            anyhow::anyhow!("disk_not_empty: there is no free space in this storage any more")
+        })?;
+    let target = &space["lvm:".len()..];
+    let group = target.split('/').next().unwrap_or_default();
+    let name = (1..)
+        .map(|n| if n == 1 { "airlink-vm".to_owned() } else { format!("airlink-vm-{n}") })
+        .find(|n| !l.volumes.iter().any(|v| v.0 == group && v.1 == *n))
+        .unwrap_or_default();
+    let size = format!("{}b", s.free);
+    let mut a = vec!["--yes", "--name", &name];
+    if s.thin {
+        a.extend(["--virtualsize", &size, "--thin", target])
+    } else {
+        a.extend(["--size", &size, target])
+    }
+    outside("lvcreate", &a, 120).await?;
+    let r = format_and_mount(&format!("/dev/{group}/{name}")).await;
+    if r.is_err() {
+        // Only the volume from above, and never while it is mounted: lvremove refuses that.
+        let _ = outside("lvremove", &["--yes", &format!("{group}/{name}")], 60).await;
+    }
+    r
+}
+/// Disks without partitions, filesystem or use. Only these may ever be formatted.
+pub async fn blank() -> Vec<Value> {
+    parse_blank(&lsblk().await)
 }
 fn parse_blank(v: &Value) -> Vec<Value> {
     let none = |x: &Value| x.is_null() || x == "";
@@ -144,6 +308,9 @@ fn parse_blank(v: &Value) -> Vec<Value> {
 }
 /// Formats an empty disk and mounts it for good.
 pub async fn prepare(device: &str) -> anyhow::Result<Value> {
+    if device.starts_with("lvm:") {
+        return prepare_volume(device).await;
+    }
     anyhow::ensure!(
         blank().await.iter().any(|d| d["path"] == device),
         "disk_not_empty: this disk is in use or has data on it"
@@ -154,6 +321,9 @@ pub async fn prepare(device: &str) -> anyhow::Result<Value> {
         sig.lines().all(|l| l.starts_with('#') || l.trim().is_empty()),
         "disk_not_empty: this disk has data on it"
     );
+    format_and_mount(device).await
+}
+async fn format_and_mount(device: &str) -> anyhow::Result<Value> {
     outside("mkfs.ext4", &["-q", "-F", "-m", "0", "-L", "airlink-vm", device], 900).await?;
     let id = outside("blkid", &["-p", "-s", "UUID", "-o", "value", device], 20).await?;
     let id = super::uuid(id.trim())?.to_owned();
@@ -205,6 +375,7 @@ pub async fn check(app: &Arc<App>) -> Value {
             addresses.push(json!({ "device": n, "ip": a["local"], "prefix": a["prefixlen"] }));
         }
     }
+    let (blocks, lvm) = (lsblk().await, lvm().await);
     json!({
         "arch": std::env::consts::ARCH,
         "hardware": hardware,
@@ -220,7 +391,9 @@ pub async fn check(app: &Arc<App>) -> Value {
         "emulation": x86 && app.cfg.network.firewall,
         "ready": x86 && missing.is_empty(),
         "mounts": mounts(),
-        "disks": blank().await,
+        "disks": parse_blank(&blocks),
+        "spaces": lvm.spaces,
+        "drives": parse_drives(&blocks, &lvm),
         "addresses": addresses,
         "fingerprint": super::peer::fingerprint(app).unwrap_or_default(),
     })
@@ -270,5 +443,37 @@ mod tests {
         ] {
             assert_eq!(d(bad.clone()), 0, "{bad}");
         }
+    }
+    #[test]
+    fn free_space_of_lvm_is_offered() {
+        let g = |n: &str, attr: &str, free: u64| json!({ "vg_name": n, "vg_attr": attr, "vg_size": "248000000000", "vg_free": free.to_string() });
+        let v = |g: &str, n: &str, attr: &str, size: u64, percent: &str, pool: &str| json!({ "vg_name": g, "lv_name": n, "lv_attr": attr, "lv_size": size.to_string(), "data_percent": percent, "pool_lv": pool });
+        let l = parse_lvm(
+            &json!({ "report": [{ "vg": [g("hdd", "wz--n-", 0), g("gone", "wz-pn-", 9 << 30), g("free", "wz--n-", 100 << 30)] }] }),
+            &json!({ "report": [{ "lv": [
+                v("hdd", "hdd", "twi-aotz--", 100 << 30, "0.00", ""),
+                v("hdd", "vm-1", "Vwi-a-tz--", 60 << 30, "0.00", "hdd"),
+                v("hdd", "off", "twi---tz--", 100 << 30, "", ""),
+                v("free", "root", "-wi-ao----", 9 << 30, "", ""),
+            ] }] }),
+            &json!({ "report": [{ "pv": [{ "pv_name": "/dev/sdb3", "vg_name": "hdd" }, { "pv_name": "/dev/sdc", "vg_name": "" }] }] }),
+        );
+        let s: Vec<_> = l.spaces.iter().map(|s| (s.path.as_str(), s.free >> 30, s.thin)).collect();
+        // An empty volume of somebody else keeps its place, and 5 % stay free.
+        assert_eq!(s, [("lvm:hdd/hdd", 37, true), ("lvm:free", 95, false)]);
+
+        let disk = |p: &str, children: Value| json!({ "path": p, "type": "disk", "size": 64u64 << 30, "pttype": "gpt", "children": children });
+        let d = parse_drives(
+            &json!({ "blockdevices": [
+                disk("/dev/sda", json!([{ "path": "/dev/sda3", "fstype": "LVM2_member", "children": [{ "path": "/dev/mapper/pve-root", "mountpoint": "/" }] }])),
+                disk("/dev/sdb", json!([{ "path": "/dev/sdb3", "fstype": "LVM2_member" }])),
+                disk("/dev/sdd", json!([{ "path": "/dev/sdd1", "fstype": "ntfs" }])),
+                { "path": "/dev/sde", "type": "disk", "size": 64u64 << 30 },
+            ] }),
+            &l,
+        );
+        let u: Vec<_> = d.iter().map(|x| x["use"].as_str().unwrap()).collect();
+        assert_eq!(u, ["system", "lvm", "data", "empty"]);
+        assert_eq!(d[1]["groups"], json!(["hdd"]));
     }
 }

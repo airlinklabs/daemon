@@ -4,6 +4,8 @@ This project follows [semantic versioning](https://semver.org). The newest versi
 
 ## [Unreleased]
 
+- **Disks for virtual machines:** the node reports every disk and what it is used for. Free space in LVM, also in thin pools as on Proxmox, can become a storage. It gets a new volume, existing ones stay untouched
+
 ## [3.0.0-beta.1]
 
 - **Airlink v3:** the daemon now has a repository of its own
