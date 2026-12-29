@@ -404,7 +404,8 @@ pub async fn check(app: &Arc<App>) -> Value {
         "installable": found("apt-get"),
         "packages": PACKAGES.join(" "),
         "qemu": version,
-        "wireguard": found("wg"),
+        // It is installed as soon as the first tunnel needs it.
+        "wireguard": found("wg") || found("apt-get"),
         "firewall": app.cfg.network.firewall,
         "compatible": x86 && kvm && app.cfg.network.firewall,
         "emulation": x86 && app.cfg.network.firewall,
@@ -427,9 +428,40 @@ pub async fn setup() -> anyhow::Result<()> {
         found("apt-get"),
         "setup_manual: only Debian and Ubuntu are set up automatically. Install QEMU, qemu-img, genisoimage and WireGuard yourself."
     );
+    install(PACKAGES).await
+}
+/// Installs what WireGuard still needs. Kernels without the module get the program that does the same.
+pub async fn wireguard() -> anyhow::Result<()> {
+    let mut want = vec![];
+    if !found("wg") {
+        want.push("wireguard-tools");
+    }
+    if !found("wireguard-go") && !wireguard_kernel().await {
+        want.push("wireguard-go");
+    }
+    if want.is_empty() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        found("apt-get"),
+        "wireguard_missing: only Debian and Ubuntu are set up automatically. Install {} yourself.",
+        want.join(" and ")
+    );
+    tracing::info!("installing {}", want.join(" and "));
+    install(&want).await
+}
+async fn wireguard_kernel() -> bool {
+    let probe = "wgalprobe";
+    let ok = exec("ip", &["link", "add", probe, "type", "wireguard"], None, 20).await.is_ok();
+    if ok {
+        let _ = exec("ip", &["link", "del", probe], None, 20).await;
+    }
+    ok
+}
+async fn install(packages: &[&str]) -> anyhow::Result<()> {
     outside("apt-get", &["update", "-q"], 300).await?;
     let mut a = vec!["install", "-y", "-q", "--no-install-recommends", "-o", "DPkg::Lock::Timeout=120"];
-    a.extend(PACKAGES);
+    a.extend(packages);
     outside("apt-get", &a, 1200).await.map(drop)
 }
 

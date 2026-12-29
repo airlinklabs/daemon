@@ -8,7 +8,10 @@ use airlink_proto::{VmHost, VmSpec, VmTunnel};
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 const RULE_MAIN: &str = "7700";
 const RULE_TUNNEL: &str = "7701";
@@ -209,6 +212,9 @@ pub async fn apply(app: &Arc<App>) {
     }
     for t in &h.tunnels {
         let r = tunnel(t).await;
+        if r.as_ref().is_err_and(|e| e.to_string().starts_with("wireguard_missing")) {
+            get_wireguard(app);
+        }
         app.vms.problem(r.err().map(|e| e.to_string()), &format!("tunnel {}", t.number));
     }
     let r = source_rules(&h).await;
@@ -284,13 +290,45 @@ pub fn wg_config(t: &VmTunnel) -> String {
     }
     s
 }
+/// Installs WireGuard in the background, so nobody waits for it, and sets up the tunnels afterwards.
+fn get_wireguard(app: &Arc<App>) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    tokio::spawn(async move {
+        let mut r = Ok(());
+        // Another program may be installing something, or the network is not there yet.
+        for wait in [0, 60, 600] {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            r = super::host::wireguard().await;
+            app.vms.problem(r.as_ref().err().map(|e| e.to_string()), "wireguard");
+            if r.is_ok() {
+                break;
+            }
+        }
+        BUSY.store(false, Ordering::SeqCst);
+        if r.is_ok() {
+            let again: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                let _l = app.vms.net.lock().await;
+                apply(&app).await;
+            });
+            again.await;
+        }
+    });
+}
 async fn tunnel(t: &VmTunnel) -> anyhow::Result<()> {
     let d = tunnel_name(t.number);
+    anyhow::ensure!(found("wg"), "wireguard_missing: the node is installing WireGuard now");
     if !std::path::Path::new("/sys/class/net").join(&d).exists()
         && let Err(e) = ip(&["link", "add", &d, "type", "wireguard"]).await
     {
-        // Kernels without the module can use the program instead, if it is installed.
-        anyhow::ensure!(found("wireguard-go"), "wireguard_missing: {e}");
+        // Kernels without the module can use the program instead.
+        anyhow::ensure!(
+            found("wireguard-go"),
+            "wireguard_missing: the node is installing WireGuard now ({e})"
+        );
         outside("wireguard-go", &[&d], 20).await?;
     }
     // `syncconf` leaves connections alone that did not change.
