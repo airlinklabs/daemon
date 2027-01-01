@@ -8,7 +8,7 @@ use crate::jobs::{Ctx, Done, Fail};
 use crate::server::Server;
 use airlink_fs::{Cancel, Entry, Kind, Root};
 use airlink_proto::{
-    BackupJob, BackupRepo, BlobOp, BlobRequest, ForgetBackupJob, RestoreJob, envelope::Body,
+    BackupJob, BackupRepo, BlobOp, BlobRequest, ForgetBackupJob, RestoreJob, RollbackJob, envelope::Body,
 };
 use bytes::Bytes;
 use rustic_core::repofile::{Metadata, Node, NodeType, SnapshotFile};
@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -525,20 +526,73 @@ pub async fn create(c: Arc<Ctx>, j: BackupJob) -> Done {
     }
     r
 }
-pub async fn restore(c: Arc<Ctx>, j: RestoreJob) -> Done {
-    let repo = j.repo.clone().ok_or_else(|| Fail::new("invalid", "missing repository"))?;
-    let store = storage(&c.app, &c.server.id, &repo)?;
+/// Stops the server, lets `work` change its files and starts it again if it was running.
+/// `work` gets a flag that it sets once files change. Until then a failure leaves the server as it was.
+async fn while_stopped(
+    c: Arc<Ctx>,
+    work: impl FnOnce(&Arc<Ctx>, &AtomicBool) -> Done + Send + 'static,
+) -> Done {
     let busy = c.server.reserve("restore")?;
     let was = c.server.is_active();
-    // Set once files change. Until then a failed restore leaves the server as it was.
-    let touched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let touched = Arc::new(AtomicBool::new(false));
     let t = touched.clone();
     c.phase("stopping");
     c.server.stop(&c.app).await?;
     let c2 = c.clone();
-    let r = tokio::task::spawn_blocking(move || -> Done {
-        let c = c2;
-        c.phase("preparing");
+    let r = tokio::task::spawn_blocking(move || {
+        c2.phase("preparing");
+        work(&c2, &t)
+    })
+    .await
+    .map_err(|e| Fail::new("internal", e.to_string()))?;
+    c.server.measure(&c.app).await;
+    drop(busy);
+    // Half restored files must not run: a world could be damaged for good.
+    if was && (r.is_ok() || !touched.load(Ordering::Relaxed)) {
+        let (s, app) = (c.server.clone(), c.app.clone());
+        tokio::spawn(async move {
+            let _ = s.start(&app).await;
+        });
+    }
+    r
+}
+/// Puts one entry of a snapshot into the folder. `dump` writes the content of a file.
+fn put_back(
+    f: &Root,
+    p: &str,
+    n: &Node,
+    dump: impl FnOnce(&mut std::fs::File) -> RusticResult<()>,
+) -> Result<(), Fail> {
+    match &n.node_type {
+        NodeType::Dir => f.mkdirs(p)?,
+        NodeType::File => {
+            if let Some((d, _)) = p.rsplit_once('/') {
+                f.mkdirs(d)?;
+            }
+            let mut out = f.create(p)?;
+            dump(out.file())?;
+            if let Some(m) = n.meta.mode {
+                out.mode = m & 0o777;
+            }
+            if let Some(t) = &n.meta.mtime {
+                let _ = out.file().set_modified(
+                    std::time::UNIX_EPOCH + Duration::from_millis(t.as_millisecond().max(0) as u64),
+                );
+            }
+            out.commit(true)?;
+        }
+        NodeType::Symlink { linktarget, .. } => {
+            let _ = f.remove(p, &(), &mut || {});
+            f.symlink(linktarget, p)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+pub async fn restore(c: Arc<Ctx>, j: RestoreJob) -> Done {
+    let repo = j.repo.clone().ok_or_else(|| Fail::new("invalid", "missing repository"))?;
+    let store = storage(&c.app, &c.server.id, &repo)?;
+    while_stopped(c, move |c, touched| {
         let repo = open(store, &repo.password, false, None)?.to_indexed()?;
         let snap = repo.get_snapshot_from_str(&j.snapshot_id, |_| true)?;
         let top = repo.node_from_snapshot_and_path(&snap, "/server")?;
@@ -562,7 +616,7 @@ pub async fn restore(c: Arc<Ctx>, j: RestoreJob) -> Done {
         if list.is_empty() && !want.is_empty() {
             return Err(Fail::new("file_not_found", "The selected files are not in this backup."));
         }
-        t.store(true, std::sync::atomic::Ordering::Relaxed);
+        touched.store(true, Ordering::Relaxed);
         // Everything is checked for readability first, so a damaged backup never replaces working files.
         if want.is_empty() && j.wipe {
             c.phase("wiping");
@@ -570,49 +624,125 @@ pub async fn restore(c: Arc<Ctx>, j: RestoreJob) -> Done {
         }
         c.phase("restoring");
         c.progress(0, total, "bytes");
-        let f = &c.server.files;
         for (p, n) in &list {
             c.check()?;
-            match &n.node_type {
-                NodeType::Dir => f.mkdirs(p)?,
-                NodeType::File => {
-                    if let Some((d, _)) = p.rsplit_once('/') {
-                        f.mkdirs(d)?;
-                    }
-                    let mut out = f.create(p)?;
-                    repo.dump(n, out.file())?;
-                    if let Some(m) = n.meta.mode {
-                        out.mode = m & 0o777;
-                    }
-                    if let Some(t) = &n.meta.mtime {
-                        let _ = out.file().set_modified(
-                            std::time::UNIX_EPOCH + Duration::from_millis(t.as_millisecond().max(0) as u64),
-                        );
-                    }
-                    out.commit(true)?;
-                    c.add(n.meta.size);
-                }
-                NodeType::Symlink { linktarget, .. } => {
-                    let _ = f.remove(p, &(), &mut || {});
-                    f.symlink(linktarget, p)?;
-                }
-                _ => {}
+            put_back(&c.server.files, p, n, |f| repo.dump(n, f))?;
+            if n.node_type == NodeType::File {
+                c.add(n.meta.size);
             }
         }
         Ok(json!({ "files": list.len(), "size": total }))
     })
     .await
-    .map_err(|e| Fail::new("internal", e.to_string()))?;
-    c.server.measure(&c.app).await;
-    drop(busy);
-    // Half restored files must not run: a world could be damaged for good.
-    if was && (r.is_ok() || !touched.load(std::sync::atomic::Ordering::Relaxed)) {
-        let (s, app) = (c.server.clone(), c.app.clone());
-        tokio::spawn(async move {
-            let _ = s.start(&app).await;
-        });
+}
+pub async fn rollback(c: Arc<Ctx>, j: RollbackJob) -> Done {
+    let repo = j.repo.clone().ok_or_else(|| Fail::new("invalid", "missing repository"))?;
+    let store = storage(&c.app, &c.server.id, &repo)?;
+    while_stopped(c, move |c, touched| {
+        let (changed, removed) = rewind(
+            store,
+            &repo.password,
+            &j.snapshot_id,
+            &c.server.files,
+            globs(&j.keep).as_ref(),
+            &*c.cancel,
+            &mut |total| {
+                touched.store(true, Ordering::Relaxed);
+                c.phase("restoring");
+                c.progress(0, total, "bytes");
+            },
+            &mut |n| c.add(n),
+        )?;
+        c.check()?;
+        Ok(json!({ "files": changed, "removed": removed }))
+    })
+    .await
+}
+/// Makes a folder equal to a snapshot and leaves alone what matches `keep`. Returns how many files went back and how many entries went away.
+#[allow(clippy::too_many_arguments)]
+fn rewind(
+    store: Storage,
+    password: &str,
+    snapshot: &str,
+    f: &Root,
+    keep: Option<&globset::GlobSet>,
+    cancel: &dyn Cancel,
+    begin: &mut dyn FnMut(u64),
+    on: &mut dyn FnMut(u64),
+) -> Result<(u64, u64), Fail> {
+    let repo = open(store, password, false, None)?.to_indexed()?;
+    let snap = repo.get_snapshot_from_str(snapshot, |_| true)?;
+    let top = repo.node_from_snapshot_and_path(&snap, "/server")?;
+    let mut then = std::collections::BTreeMap::new();
+    for x in repo.ls(&top, &LsOptions::default())? {
+        let (p, n) = x?;
+        let p = p.to_string_lossy().trim_start_matches('/').to_owned();
+        if !p.is_empty() && !keep.is_some_and(|k| k.is_match(&p)) {
+            then.insert(p, n);
+        }
     }
-    r
+    let same = |e: &Entry, n: &Node| match (&e.kind, &n.node_type) {
+        (Kind::Dir, NodeType::Dir) => true,
+        (Kind::File, NodeType::File) => {
+            e.size == n.meta.size
+                && n.meta.mtime.as_ref().is_some_and(|t| {
+                    t.as_millisecond() == e.mtime * 1000 + i64::from(e.mtime_nsec) / 1_000_000
+                })
+        }
+        _ => false,
+    };
+    // Looks at everything before the first change.
+    let mut gone = Vec::new();
+    let mut stack = vec![children(f, "")?];
+    while let Some(l) = stack.last_mut() {
+        let Some((p, e)) = l.next() else {
+            stack.pop();
+            continue;
+        };
+        if cancel.cancelled() {
+            return Err(Fail::new("cancelled", "cancelled"));
+        }
+        if keep.is_some_and(|k| k.is_match(&p)) {
+            continue;
+        }
+        match then.get(&p) {
+            Some(n) if same(&e, n) => {
+                // Folders stay in the list, so an empty one is never missing.
+                if e.kind == Kind::File {
+                    then.remove(&p);
+                }
+            }
+            // A file that changed is replaced in one step below.
+            Some(n) if e.kind == Kind::File && n.node_type == NodeType::File => {}
+            _ => gone.push((p.clone(), e.kind == Kind::Dir)),
+        }
+        if e.kind == Kind::Dir {
+            stack.push(children(f, &p)?);
+        }
+    }
+    begin(then.values().map(|n| n.meta.size).sum());
+    let mut removed = 0;
+    // From the inside out. A folder that still has something to keep stays.
+    for (p, dir) in gone.iter().rev() {
+        if *dir {
+            removed += u64::from(f.rmdir(p).is_ok());
+        } else {
+            f.remove(p, cancel, &mut || {})?;
+            removed += 1;
+        }
+    }
+    let mut changed = 0;
+    for (p, n) in &then {
+        if cancel.cancelled() {
+            return Err(Fail::new("cancelled", "cancelled"));
+        }
+        put_back(f, p, n, |o| repo.dump(n, o))?;
+        if n.node_type != NodeType::Dir {
+            changed += 1;
+            on(n.meta.size);
+        }
+    }
+    Ok((changed, removed))
 }
 pub async fn forget(c: Arc<Ctx>, j: ForgetBackupJob) -> Done {
     let repo = j.repo.clone().ok_or_else(|| Fail::new("invalid", "missing repository"))?;
@@ -795,6 +925,53 @@ mod tests {
         assert_eq!(unpack(&s, second.id.to_hex().as_str())["a.txt"], b"two");
         verify(s.clone(), "pw").unwrap();
         assert!(open(s, "wrong", false, None).is_err());
+    }
+    #[test]
+    fn a_rollback_undoes_changes_and_leaves_worlds_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let r = root(&t.path().join("files"));
+        let s = Storage::Local(t.path().join("repo"));
+        let keep = ["/world/", "logs/", "*.db"];
+        put(&r, "server.properties", b"motd=old");
+        put(&r, "plugins/A/config.yml", b"a: 1");
+        put(&r, "plugins/gone.jar", b"jar");
+        put(&r, "same.txt", b"same");
+        put(&r, "swap", b"a file");
+        put(&r, "world/level.dat", b"day 1");
+        r.mkdirs("empty").unwrap();
+        let id = save(&s, &r, &keep).unwrap().id.to_hex().to_string();
+        let inode = r.stat("same.txt").unwrap().ino;
+        put(&r, "server.properties", b"motd=newer");
+        put(&r, "plugins/A/config.yml", b"a: 22");
+        put(&r, "plugins/New/config.yml", b"new");
+        put(&r, "plugins/New/data.db", b"money");
+        put(&r, "plugins/Other/lang/en.yml", b"new");
+        put(&r, "world/level.dat", b"day 2");
+        for p in ["plugins/gone.jar", "swap", "empty"] {
+            r.remove(p, &(), &mut || {}).unwrap();
+        }
+        put(&r, "swap/inside", b"now a folder");
+        std::os::unix::fs::symlink("/etc", t.path().join("files/link")).unwrap();
+        let k = globs(&keep.map(String::from));
+        let back = || {
+            rewind(s.clone(), "pw", &id, &r, k.as_ref(), &(), &mut |_| {}, &mut |_| {}).map_err(|e| e.message)
+        };
+        assert_eq!(back().unwrap().0, 4);
+        let read = |p: &str| r.read_limited(p, 100).map(|b| String::from_utf8(b).unwrap()).ok();
+        for (p, now) in [
+            ("server.properties", Some("motd=old")),
+            ("plugins/A/config.yml", Some("a: 1")),
+            ("plugins/gone.jar", Some("jar")),
+            ("swap", Some("a file")),
+            ("plugins/New/config.yml", None),
+            ("plugins/New/data.db", Some("money")),
+            ("world/level.dat", Some("day 2")),
+        ] {
+            assert_eq!(read(p).as_deref(), now, "{p}");
+        }
+        assert!(r.exists("empty") && !r.exists("plugins/Other") && !r.exists("link"));
+        assert_eq!(r.stat("same.txt").unwrap().ino, inode, "what did not change is not written again");
+        assert_eq!(back().unwrap(), (0, 0));
     }
     #[test]
     fn an_interrupted_backup_does_no_harm_and_damage_is_found() {

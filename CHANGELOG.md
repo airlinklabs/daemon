@@ -4,6 +4,7 @@ This project follows [semantic versioning](https://semver.org). The newest versi
 
 ## [Unreleased]
 
+- **Undo for the assistant:** the files of a server go back to an earlier state. Only what differs is written, newer files are removed, and worlds, player data and databases stay untouched
 - **Storage for servers and backups:** other disks can keep the files of servers and their local backups. Servers move between disks with all their files, permissions and times. If a disk is missing, its servers wait for it instead of starting empty
 - **Traffic:** the node counts what servers and virtual machines send and receive, also across restarts, and can switch their network off when the panel says that a limit is reached. Virtual machines report their speed instead of a sum
 - **Upload speed:** a limit now reaches the speed that is set. Before, large packets were dropped and only a part of it was left, about a fifth at 100 Mbit/s

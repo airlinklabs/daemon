@@ -419,6 +419,7 @@ async fn run(c: Arc<Ctx>, job: Job) -> Done {
         }
         Job::Backup(j) => crate::backup::create(c, j).await,
         Job::Restore(j) => crate::backup::restore(c, j).await,
+        Job::Rollback(j) => crate::backup::rollback(c, j).await,
         Job::ForgetBackup(j) => crate::backup::forget(c, j).await,
         Job::Fetch(j) => fetch_file(c, j).await,
         Job::FetchMany(j) => fetch_many(c, j).await,
